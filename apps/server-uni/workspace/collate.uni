@@ -1,0 +1,74 @@
+//! `String.prototype.localeCompare` as the Node server runs it (ICU, the `en-US` locale), for
+//! the orders it sorts paths and names in: letters before digits before punctuation in the
+//! root collation's order, case only breaking ties (lower case first), and the whole string
+//! compared at each level before the next.
+//!
+//! ASCII is ordered exactly; other characters come after ASCII letters, by code point, with
+//! the accents and other marks of Latin letters not folded.
+
+/// The punctuation and digits of ASCII in the root collation's order, before the letters.
+const ORDER: str = " _-,;:!?.'\"()[]\{\}@*/\\&#%`^+<=>|~$0123456789"
+
+/// The primary weight of a character: case and nothing else ignored.
+fn primary(c: char): i64 {
+    const x = c as i64
+    if x >= 65 && x <= 90 {
+        return 100 + (x - 65)
+    }
+    if x >= 97 && x <= 122 {
+        return 100 + (x - 97)
+    }
+    if x < 128 {
+        var i = 0
+        for b in ORDER.bytes() {
+            if b as i64 == x {
+                return 10 + i
+            }
+            i += 1
+        }
+        // Control characters sort first.
+        return x / 64
+    }
+    return 1000 + x
+}
+
+/// The tertiary weight: lower case before upper case.
+fn tertiary(c: char): i64 {
+    const x = c as i64
+    return if x >= 65 && x <= 90 { 1 } else { 0 }
+}
+
+/// Negative when `a` sorts before `b`, positive after, 0 when they are the same.
+pub fn compare(a: str, b: str): i64 {
+    const ca = a.chars().to_list()
+    const cb = b.chars().to_list()
+    var i = 0
+    while i < ca.len && i < cb.len {
+        const d = primary(ca[i]) - primary(cb[i])
+        if d != 0 {
+            return d
+        }
+        i += 1
+    }
+    if ca.len != cb.len {
+        return ca.len - cb.len
+    }
+    for j in 0..ca.len {
+        const d = tertiary(ca[j]) - tertiary(cb[j])
+        if d != 0 {
+            return d
+        }
+    }
+    return 0
+}
+
+/// Whether `a` sorts before `b`, for `sort_by`.
+pub fn less(a: str, b: str): bool {
+    return compare(a, b) < 0
+}
+
+test "the order of Node's localeCompare" {
+    var t: List<String> = ["a/b", "a-b", "a.b", "ab", "Ab", "a_b", "a b", "a", "A", "a1", "a10", "a2", "src/x", "src-x", "src.x", "README.md", "readme.md", "Readme.md"]
+    t.sort_by((x, y) => less(x, y))
+    assert t == ["a", "A", "a b", "a_b", "a-b", "a.b", "a/b", "a1", "a10", "a2", "ab", "Ab", "readme.md", "Readme.md", "README.md", "src-x", "src.x", "src/x"]
+}

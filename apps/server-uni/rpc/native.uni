@@ -17,12 +17,14 @@ import json
 import rpc.envelope
 import rpc.link
 import rpc.link.{Link, Answer}
+import workspace.service
+import workspace.service.{Workspace}
 
 const READ: str = "orchestration:read"
 const OPERATE: str = "orchestration:operate"
 
-/// The native methods, each as its tag and the scope a session needs to call it, in the order
-/// of `packages/contracts/src/rpc.ts`.
+/// The native methods of slices 1 and 2, each as its tag and the scope a session needs to call
+/// it, in the order of `packages/contracts/src/rpc.ts`; slice 3's are `workspace.service.METHODS`.
 const METHODS: [(str, str); 7] = [
     ("server.probe", READ),
     ("server.getConfig", READ),
@@ -37,6 +39,12 @@ const METHODS: [(str, str); 7] = [
 fn scope_of(tag: str): str? {
     const all = METHODS
     for (t, scope) in all {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    const workspace_methods = service.METHODS
+    for (t, scope) in workspace_methods {
         if t == tag {
             return Some(scope)
         }
@@ -60,6 +68,10 @@ pub fn tags(): List<String> {
     var out: List<String> = []
     const all = METHODS
     for (t, _) in all {
+        out.push(t.copy())
+    }
+    const workspace_methods = service.METHODS
+    for (t, _) in workspace_methods {
         out.push(t.copy())
     }
     return out
@@ -97,6 +109,7 @@ pub struct Context {
     pub session: Session
     pub store: Store
     pub link: Link
+    pub workspace: Workspace
 }
 
 fn reply_frame(request_id: str, own r: Reply): String {
@@ -144,6 +157,14 @@ pub async fn run(ctx: Context, own id: String, own tag: String, own payload: jso
     }
     if !ctx.session.has_scope(scope) {
         return ctx.link.send(envelope.exit_failure(id, authorization_error(scope)))
+    }
+    if tag == "projects.subscribeWorkspaceChanges" {
+        await service.changes_stream(ctx.workspace, ctx.link, id, payload)
+        return
+    }
+    if tag.starts_with("projects.") || tag == "filesystem.browse" || tag == "assets.createUrl" {
+        await service.answer(ctx.workspace, ctx.link, id, tag, payload)
+        return
     }
     if tag == "server.getSettings" {
         const s = ctx.store.copy()
@@ -340,7 +361,9 @@ test "the slice's methods are answered here, and other methods are not" {
     assert handles("server.getConfig") && handles("server.updateSettings") && handles("subscribeServerConfig")
     assert !handles("server.refreshProviders")
     assert is_immediate("server.probe") && !is_immediate("server.getSettings")
-    assert tags().len == 7
+    assert handles("projects.readFile") && handles("projects.subscribeWorkspaceChanges") && handles("assets.createUrl")
+    assert !handles("projects.list")
+    assert tags().len == 17
 }
 
 test "server.probe answers an empty object" {

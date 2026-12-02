@@ -1,0 +1,98 @@
+//! Reading the workspace methods' payloads as their schemas decode them, with Effect's
+//! messages for what is wrong (the Node server answers those with a defect before the
+//! handler runs): `TrimmedNonEmptyString` trims and must not be empty, `PositiveInt` and the
+//! other checks say what they expected.
+import config.issues
+import json
+
+/// A field that must be there: a string, trimmed, from `min` to `max` bytes long (`max` 0 for
+/// no limit). `trim` false keeps the text as it is (`Schema.String`).
+pub fn text(v: json.Value, name: str, path: str = "", min: i64 = 1, max: i64 = 0, trim: bool = true): Result<String> {
+    const kp = issues.key(path, name)
+    if !v.has(name) {
+        return error(issues.at("Missing key", kp))
+    }
+    return text_value(v.get(name), kp, min, max, trim)
+}
+
+/// A field that may be left out.
+pub fn optional_text(v: json.Value, name: str, path: str = "", max: i64 = 0): Result<String?> {
+    if !v.has(name) {
+        return Ok(None)
+    }
+    return Some(text_value(v.get(name), issues.key(path, name), 1, max, true)?)
+}
+
+fn text_value(x: json.Value, kp: str, min: i64, max: i64, trim: bool): Result<String> {
+    const t = x.as_text() ?? return error(issues.at("Expected string, got {issues.show(x)}", kp))
+    const value = if trim { t.trim().copy() } else { t.copy() }
+    if value.len < min {
+        return error(issues.at("Expected a value with a length of at least {min}, got {issues.show(json.text(value))}", kp))
+    }
+    if max > 0 && utf16_len(value) > max {
+        return error(issues.at("Expected a value with a length of at most {max}, got {issues.show(json.text(value))}", kp))
+    }
+    return value
+}
+
+/// The length JavaScript gives a string: UTF-16 code units.
+pub fn utf16_len(s: str): i64 {
+    var n = 0
+    for c in s.chars() {
+        n += if (c as i64) > 0xFFFF { 2 } else { 1 }
+    }
+    return n
+}
+
+/// An optional `Schema.Boolean`.
+pub fn optional_bool(v: json.Value, name: str, path: str = ""): Result<bool?> {
+    if !v.has(name) {
+        return Ok(None)
+    }
+    const x = v.get(name)
+    return Some(x.as_bool() ?? return error(issues.at("Expected boolean, got {issues.show(x)}", issues.key(path, name))))
+}
+
+/// A `PositiveInt` no larger than `max` (0 for no limit); optional when `required` is false.
+pub fn positive_int(v: json.Value, name: str, max: i64 = 0, required: bool = true, path: str = ""): Result<i64?> {
+    const kp = issues.key(path, name)
+    if !v.has(name) {
+        if required {
+            return error(issues.at("Missing key", kp))
+        }
+        return Ok(None)
+    }
+    const x = v.get(name)
+    const n = x.as_number() ?? return error(issues.at("Expected number, got {issues.show(x)}", kp))
+    const i = x.as_int() ?? return error(issues.at("Expected an integer, got {issues.show(x)}", kp))
+    if (i as f64) != n {
+        return error(issues.at("Expected an integer, got {issues.show(x)}", kp))
+    }
+    if i < 1 {
+        return error(issues.at("Expected a value greater than or equal to 1, got {issues.show(x)}", kp))
+    }
+    if max > 0 && i > max {
+        return error(issues.at("Expected a value less than or equal to {max}, got {issues.show(x)}", kp))
+    }
+    return Some(i)
+}
+
+/// The payload is an object.
+pub fn object(v: json.Value, path: str = ""): Result<void> {
+    match v {
+        Object(_) => {}
+        _ => return error(issues.at("Expected object, got {issues.show(v)}", path)),
+    }
+}
+
+test "fields decode with Effect's messages" {
+    const v = json.parse("\{\"a\":\"  x \",\"e\":\"  \",\"n\":5,\"b\":true,\"z\":0\}")?
+    assert text(v, "a")? == "x"
+    assert text(v, "e").err()!.message == "Expected a value with a length of at least 1, got \"\"\n  at [\"e\"]"
+    assert text(v, "missing").err()!.message == "Missing key\n  at [\"missing\"]"
+    assert text(v, "n").err()!.message == "Expected string, got 5\n  at [\"n\"]"
+    assert positive_int(v, "z").err()!.message == "Expected a value greater than or equal to 1, got 0\n  at [\"z\"]"
+    assert positive_int(v, "n", 3).err()!.message == "Expected a value less than or equal to 3, got 5\n  at [\"n\"]"
+    assert optional_bool(v, "b")? == Some(true) && optional_bool(v, "q")? == None
+    assert utf16_len("a😀") == 3
+}

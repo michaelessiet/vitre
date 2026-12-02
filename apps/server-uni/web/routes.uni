@@ -1,6 +1,7 @@
 //! The gateway's HTTP side: the routes it answers itself, the `/ws` upgrade, and every other
 //! request passed to the Node child. The answers follow `apps/server/src/auth/http.ts` and
 //! `packages/contracts/src/environmentHttp.ts`.
+import assets.access
 import auth.client
 import auth.service.{Auth, Failure}
 import auth.service
@@ -11,6 +12,7 @@ import http
 import json
 import proxy.forward.{Upstream}
 import rpc.connection
+import workspace.service.{Workspace}
 
 /// What every handler shares. It does not change once the gateway is serving.
 pub struct Gateway {
@@ -22,6 +24,8 @@ pub struct Gateway {
     pub trace: bool
     /// The settings and keybindings files (`config/store.uni`).
     pub config: Store
+    /// The workspace methods' indexes and watches, and the asset signing (slice 3).
+    pub workspace: Workspace
 }
 
 /// The router: native routes first, the Node child for the rest.
@@ -31,6 +35,7 @@ pub fn router(gw: shared Gateway): http.Router {
     r.get("/.well-known/t3/environment", (req) => environment(req, gw))
     r.post("/oauth/token", (req) => token(req, gw))
     r.post("/api/auth/websocket-ticket", (req) => websocket_ticket(req, gw))
+    r.get("/api/assets/*rest", (req) => access.serve(gw.workspace.assets, req))
     r.websocket_with_request("/ws", (req, ws) => connection.serve(req, ws, gw))
     r.otherwise((req) => gw.upstream.forward(req))
     return r

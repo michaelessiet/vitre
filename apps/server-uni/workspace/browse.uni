@@ -1,0 +1,106 @@
+//! `filesystem.browse`: the directories whose names start with what was typed, for the path
+//! completion of the "add project" dialog, as `WorkspaceEntries.browse` in
+//! `apps/server/src/workspace/WorkspaceEntries.ts` lists them.
+import file
+import fs
+import json
+import path
+@experimental import watch
+import workspace.collate
+import workspace.files.{Reply}
+import workspace.node
+
+/// `process.platform`.
+pub fn platform(): str {
+    return if watch.backend() == "fsevents" { "darwin" } else { "linux" }
+}
+
+fn is_windows_absolute(p: str): bool {
+    if p.starts_with("\\\\") {
+        return true
+    }
+    if p.len >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+        return p.len == 2 || p[2] == '/' || p[2] == '\\'
+    }
+    return false
+}
+
+fn is_explicit_relative(p: str): bool {
+    return p == "." || p == ".." || p.starts_with("./") || p.starts_with("../") || p.starts_with(".\\") || p.starts_with("..\\")
+}
+
+fn browse_error(partial: str, cwd: String?, failure: str, parent: String?, platform: String?, cause: json.Value): Reply {
+    var e = json.object()
+    e.set("_tag", json.text("FilesystemBrowseError"))
+    e.set("partialPath", json.text(partial))
+    if const c = cwd {
+        e.set("cwd", json.text(c))
+    }
+    e.set("failure", json.text(failure))
+    if const p = parent {
+        e.set("parentPath", json.text(p))
+    }
+    if const p = platform {
+        e.set("platform", json.text(p))
+    }
+    const from = if const c = cwd { " from '{c}'" } else { String.new() }
+    e.set("message", json.text("Failed to browse filesystem path '{partial}'{from}."))
+    e.set("cause", cause.copy())
+    return Reply.Failure(e)
+}
+
+/// `filesystem.browse`.
+@blocking
+pub fn browse(partial: str, cwd: String?): Reply {
+    const from = if const c = cwd { " from '{c}'" } else { String.new() }
+    if is_windows_absolute(partial) {
+        const p = platform()
+        return browse_error(partial, cwd, "windows_path_unsupported", None, Some(p.copy()), node.cause("WorkspaceEntriesWindowsPathUnsupportedError", "Windows-style workspace path '{partial}' is not supported on '{p}'{from}.", None))
+    }
+    var resolved = String.new()
+    if !is_explicit_relative(partial) {
+        resolved = node.resolve(node.expand_home(partial))
+    } else {
+        const c = cwd ?? return browse_error(partial, cwd, "current_project_required", None, None, node.cause("WorkspaceEntriesCurrentProjectRequiredError", "A current project is required to browse relative workspace path '{partial}'.", None))
+        resolved = node.resolve(node.expand_home(c), partial)
+    }
+    const ends_with_separator = partial.ends_with("/") || partial.ends_with("\\") || partial == "~"
+    const parent = if ends_with_separator { resolved.copy() } else { path.dir(resolved).copy() }
+    const prefix = if ends_with_separator { String.new() } else { path.base(resolved).copy() }
+    var names = List<String>.new()
+    match fs.list_dir(parent) {
+        Ok(n) => names = n,
+        Err(e) => {
+            if !file.is_permission_denied(e) {
+                return browse_error(partial, cwd, "read_directory_failed", Some(parent.copy()), None, node.cause("WorkspaceEntriesReadDirectoryError", "Failed to read workspace directory '{parent}' while browsing '{partial}'{from}.", Some(node.system(e, "scandir", parent))))
+            }
+        }
+    }
+    const show_hidden = ends_with_separator || prefix.starts_with(".")
+    const lower_prefix = prefix.to_lower()
+    var found = List<String>.new()
+    for name in names {
+        const info = file.link_info(path.join(parent, name)).ok() ?? continue
+        if info.kind == file.Kind.Dir && name.to_lower().starts_with(lower_prefix) && (show_hidden || !name.starts_with(".")) {
+            found.push(name.copy())
+        }
+    }
+    found.sort_by((a, b) => collate.less(a, b))
+    var entries = json.array()
+    for name in found {
+        var e = json.object()
+        e.set("name", json.text(name))
+        e.set("fullPath", json.text(path.join(parent, name)))
+        entries.push(e)
+    }
+    var v = json.object()
+    v.set("parentPath", json.text(parent))
+    v.set("entries", entries)
+    return Reply.Value(v)
+}
+
+test "windows paths and explicit relative paths" {
+    assert is_windows_absolute("C:\\x") && is_windows_absolute("c:") && is_windows_absolute("\\\\host\\share")
+    assert !is_windows_absolute("/c:/x") && !is_windows_absolute("cx")
+    assert is_explicit_relative("./a") && is_explicit_relative("..") && !is_explicit_relative(".a")
+}

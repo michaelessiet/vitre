@@ -12,11 +12,13 @@ Vitre app ──HTTP + /ws──▶ vitre-server (Uni, 127.0.0.1:<app port>)
                             ├─ native: readiness, /oauth/token, /api/auth/websocket-ticket,
                             │          /ws (Effect-RPC envelopes, Ping), server.probe,
                             │          settings, keybindings, getConfig, subscribeServerConfig
-                            │          (settings.json and keybindings.json, watched)
+                            │          (settings.json and keybindings.json, watched),
+                            │          projects.*, filesystem.browse, assets.createUrl and
+                            │          GET /api/assets/* (the workspace)
                             └─ forwards the rest ──HTTP + /ws──▶ node apps/server (127.0.0.1:<private port>)
 ```
 
-## What it does today (slices 1 and 2)
+## What it does today (slices 1 to 3)
 
 - **Startup.** Reads the bootstrap envelope from standard input (`--bootstrap-fd 0`), makes
   the folders under the Vitre home, the signing secret (`userdata/secrets/server-signing-key.bin`)
@@ -57,6 +59,21 @@ Vitre app ──HTTP + /ws──▶ vitre-server (Uni, 127.0.0.1:<app port>)
   limits, drops Node's own settings and keybindings events, and paces what it sends the app
   by the app's Acks.
 
+- **The workspace (slice 3).** `projects.listEntries`, `projects.searchEntries`,
+  `projects.readFile`, `projects.writeFile`, `projects.mutateEntry`, `projects.copyEntry`,
+  `projects.searchContent`, the `projects.subscribeWorkspaceChanges` stream,
+  `filesystem.browse` and `assets.createUrl` are answered here (`workspace/`, `assets/`), with
+  the same JSON and errors as Node, and `GET /api/assets/<token>/<name>` serves the signed
+  asset URLs with Node's headers. The file index walks a workspace as Node's fff index does
+  (`.gitignore` and `.ignore` through Uni's `ignore` module, hidden files only in a git
+  repository, git's status of each file, the entries git ignores from `git ls-files`) and
+  ranks with Uni's `fuzzy` module, which scores as fff does; it is walked again after a change
+  the shared watcher reports, or a write through the gateway. Content search runs the same
+  `rg` Node runs (`@vscode/ripgrep`, found from the server entry, or `VITRE_GATEWAY_RG`). A
+  workspace file's URL is resolved through its thread, read from the projection tables of
+  `state.sqlite`; asset tokens are signed with the `asset-access-signing-key` secret both
+  servers share.
+
 ### Why the Node child gets its own token
 
 The gateway gives Node a fresh random bootstrap token, never the app's. Only the gateway
@@ -87,6 +104,17 @@ scopes and disconnect.
 | `config/keybindings.uni`              | Keybinding rules, shortcuts, conditions, defaults, the keymap  |
 | `config/store.uni`                    | The two files: cache, atomic writes, watching, subscribers     |
 | `config/issues.uni`                   | Effect Schema's messages; lenient JSON                         |
+| `workspace/service.uni`               | The workspace methods: payloads, answers, the change stream    |
+| `workspace/paths.uni`                 | Workspace roots and the paths inside them                      |
+| `workspace/files.uni`                 | Reading, writing, creating, renaming, deleting and copying     |
+| `workspace/index.uni`                 | The file index: walking, git status, listing and search        |
+| `workspace/content.uni`               | Content search with ripgrep                                    |
+| `workspace/browse.uni`                | `filesystem.browse`                                            |
+| `workspace/watches.uni`               | One shared watcher per workspace root                          |
+| `workspace/collate.uni`               | `localeCompare`'s order                                        |
+| `workspace/payload.uni`               | Payload fields with Effect's messages                          |
+| `workspace/node.uni`                  | Node's error causes and `path` functions                       |
+| `assets/access.uni`                   | Signed asset URLs, the favicon resolver, the asset route       |
 | `proxy/child.uni`                     | Starting and stopping the Node child                           |
 | `proxy/forward.uni`                   | Forwarding HTTP requests                                       |
 | `proxy/routes.uni`                    | Request id mapping between the app and Node                    |
@@ -99,8 +127,9 @@ handler; a native HTTP route goes in `web/routes.uni`.
 ## Building
 
 You need a Uni compiler whose standard library has `http.listen(..., host)`,
-`Router.websocket_with_request` and the `watch` module (uni-lang branch `vitre-std2`, which
-has `vitre-std` in it; build it with `cargo build --release` in `compiler/`).
+`Router.websocket_with_request`, the `watch`, `ignore` and `fuzzy` modules and
+`file.real_path` (uni-lang branch `vitre-std3`, which has `vitre-std` and `vitre-std2` in it;
+build it with `cargo build --release` in `compiler/`).
 
 ```sh
 UNI=/path/to/uni-lang/compiler/target/release/uni apps/server-uni/scripts/build.sh
@@ -139,6 +168,7 @@ echo '{"mode":"desktop","noBrowser":true,"port":4777,"t3Home":"/tmp/vitre-home",
 | `VITRE_GATEWAY_NODE`         | The Node binary for the child; `node` on `PATH` by default    |
 | `VITRE_READY_SIGNAL=1`       | Print the readiness line                                      |
 | `VITRE_GATEWAY_TRACE=1`      | Log on stderr whether each RPC request is native or forwarded |
+| `VITRE_GATEWAY_RG`           | The `rg` for content search; else `@vscode/ripgrep`'s         |
 | `T3CODE_HOME`                | Overrides the envelope's `t3Home`, as for Node                |
 
 ## Testing
@@ -159,8 +189,14 @@ with the gateway in Node's place, then slice 2's `spike_config`: (f) the same se
 keybindings and `getConfig` calls made to Node alone and then to the gateway from the same
 files must give the same answers and leave the same files, and (g) settings.json and
 keybindings.json edited by hand must reach a `subscribeServerConfig` subscriber, one chunk per
-Ack; then (e) `scripts/shutdown_check.py`: SIGTERM to the gateway alone, SIGTERM to its
-process group, and the Node child dying.
+Ack; then slice 3's `spike_workspace`: (h) 110 workspace calls (listing, search, reading,
+writing, creating, renaming, deleting, copying, content search, browsing, asset URLs; valid
+and not) made to Node alone and then to the gateway, from the same seeded git repository and
+plain folder, must give the same answers and leave the same files, (i) the asset URLs Node
+signed must be served by the gateway with the same status, headers and bytes, and (j) files
+written by hand must reach a `projects.subscribeWorkspaceChanges` subscriber, one chunk per
+Ack, nothing from `node_modules`; then (e) `scripts/shutdown_check.py`: SIGTERM to the gateway
+alone, SIGTERM to its process group, and the Node child dying.
 
 ## Limits
 
@@ -171,6 +207,11 @@ process group, and the Node child dying.
   never starts one.
 - A settings change reaches the Node child through its file watcher, about 100 ms after the
   gateway writes it; a forwarded request made in that time sees the old settings.
+- Search results with the same score are ranked in fff's order where fff sorts stably; where
+  it uses Rust's unstable sorts (more than 100 matches, or more than 20 files and folders
+  merged) equal scores may come in another order. See docs/uni-sidecar.md, slice 3.
+- The file index is walked again in full after any change in its workspace (fff updates its
+  own in place), and asset files are served whole, not streamed.
 - Defects and errors whose text Effect makes from its own objects are close but not
   identical: a patch that fails `normalize` carries `{ message }` as its cause where Node
   serializes the whole `SchemaError`, and a `keybindings.json` that is not JSON gets the Uni

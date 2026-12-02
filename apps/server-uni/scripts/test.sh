@@ -7,7 +7,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 uni=${UNI:-uni}
 cd "$here"
-"$uni" test main.uni boot auth web rpc proxy config
+"$uni" test main.uni boot auth web rpc proxy config workspace assets
 for check in checks/*.uni; do
     "$uni" run "$check"
 done

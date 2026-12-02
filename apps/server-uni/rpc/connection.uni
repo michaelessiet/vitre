@@ -176,7 +176,7 @@ pub async fn serve(req: http.Request, ws: http.WebSocket, gw: shared Gateway) {
     const writer = write_out(app, l.out)
     const up_writer = write_up(upstream, l.up)
     const relay = pump(upstream, l)
-    const ctx = native.Context { session: session.copy(), store: gw.config.copy(), link: l.copy() }
+    const ctx = native.Context { session: session.copy(), store: gw.config.copy(), link: l.copy(), workspace: gw.workspace.copy() }
     while true {
         match await app.receive() {
             Ok(Some(Text(t))) => {

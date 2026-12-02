@@ -1,0 +1,449 @@
+//! The workspace methods (slice 3): their payloads, their answers and their errors, as
+//! `apps/server/src/ws.ts` wires `WorkspaceEntries`, `WorkspaceFileSystem`,
+//! `WorkspaceContentSearch`, `WorkspaceWatcher` and `AssetAccess` to them.
+import assets.access
+import assets.access.{Assets}
+import auth.instant
+import config.issues
+import json
+import rpc.envelope
+import rpc.link
+import rpc.link.{Link}
+import time
+import workspace.browse
+import workspace.content
+import workspace.files
+import workspace.files.{Reply}
+import workspace.index
+import workspace.index.{Indexes}
+import workspace.node
+import workspace.paths
+import workspace.paths.{Root}
+import workspace.payload as fields
+import workspace.watches
+import workspace.watches.{Watches, Change}
+
+/// The workspace's shared parts. Copies share them.
+pub struct Workspace {
+    pub indexes: Indexes
+    pub watches: Watches
+    pub assets: Assets
+    /// The `rg` to run (`content.ripgrep_path`).
+    pub rg: String
+}
+
+pub fn new(own assets: Assets, own rg: String, darwin: bool): Workspace {
+    const w = watches.new()
+    return Workspace { indexes: index.new(w, darwin), watches: w, assets: assets, rg: rg }
+}
+
+/// The methods of this slice, with the scope each needs, in the order of
+/// `packages/contracts/src/rpc.ts`.
+pub const METHODS: [(str, str); 10] = [
+    ("projects.listEntries", "orchestration:read"),
+    ("projects.readFile", "orchestration:read"),
+    ("projects.searchEntries", "orchestration:read"),
+    ("projects.writeFile", "orchestration:operate"),
+    ("projects.mutateEntry", "orchestration:operate"),
+    ("projects.copyEntry", "orchestration:operate"),
+    ("projects.searchContent", "orchestration:read"),
+    ("filesystem.browse", "orchestration:read"),
+    ("assets.createUrl", "orchestration:read"),
+    ("projects.subscribeWorkspaceChanges", "orchestration:read"),
+]
+
+/// What a method answers: a value or a typed error, or a defect for a payload it cannot read.
+pub enum Outcome {
+    Done(reply: Reply)
+    Defect(message: String)
+}
+
+fn exit_frame(id: str, o: Outcome): String {
+    return match o {
+        Done(r) => match r {
+            Value(v) => envelope.exit_success(id, v.copy())
+            Failure(e) => envelope.exit_failure(id, e.copy())
+        }
+        Defect(m) => envelope.exit_defect(id, m)
+    }
+}
+
+/// The failure context `projectEntriesFailureContext` gives a root that cannot be used.
+fn entries_root_failure(r: Root): (String, String, String?) {
+    return match r {
+        Found(p) => ("".copy(), p.copy(), None)
+        Missing(n) => ("workspace_root_not_found".copy(), n.copy(), None)
+        NotDirectory(n) => ("workspace_root_not_directory".copy(), n.copy(), None)
+        StatFailed(n, _) => ("workspace_root_stat_failed".copy(), n.copy(), Some("validate-existing".copy()))
+    }
+}
+
+/// `ProjectListEntriesError` or `ProjectSearchEntriesError`.
+fn entries_error(tag: str, cwd: str, search: (i64, i64)?, failure: str, normalized: str, detail: String?, cause: json.Value): Reply {
+    var e = json.object()
+    e.set("_tag", json.text(tag))
+    e.set("cwd", json.text(cwd))
+    if const sz = search {
+        e.set("queryLength", json.int(sz.0))
+        e.set("limit", json.int(sz.1))
+    }
+    e.set("failure", json.text(failure))
+    e.set("normalizedCwd", json.text(normalized))
+    if const d = detail {
+        e.set("detail", json.text(d))
+    }
+    const what = if search != None { "search" } else { "list" }
+    e.set("message", json.text("Failed to {what} workspace entries in '{cwd}'."))
+    e.set("cause", cause.copy())
+    return Reply.Failure(e)
+}
+
+/// `projects.listEntries` and `projects.searchEntries`.
+async fn entries(w: Workspace, payload: json.Value, search: bool): Outcome {
+    match fields.object(payload) {
+        Ok(_) => {}
+        Err(e) => return Outcome.Defect(e.message),
+    }
+    const cwd = fields.text(payload, "cwd") ?? return Outcome.Defect(fields.text(payload, "cwd").err()!.message.copy())
+    var query = String.new()
+    var limit = 0
+    if search {
+        query = match fields.text(payload, "query", max: 256) {
+            Ok(q) => q,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        limit = match fields.positive_int(payload, "limit", 200) {
+            Ok(n) => n ?? 0,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+    }
+    const tag = if search { "ProjectSearchEntriesError" } else { "ProjectListEntriesError" }
+    const sizes: (i64, i64)? = if search { Some((fields.utf16_len(query), limit)) } else { None }
+    const raw = cwd.copy()
+    const root = await spawn(() => paths.normalize_root(raw))
+    const normalized = match root {
+        Found(p) => p.copy(),
+        r => {
+            const (failure, n, detail) = entries_root_failure(r)
+            return Outcome.Done(entries_error(tag, cwd, sizes, failure, n, detail, paths.root_error(cwd, r) ?? json.object()))
+        }
+    }
+    const snapshot = match await w.indexes.snapshot(normalized) {
+        Ok(s) => s,
+        Err(e) => {
+            const reason = e.message.copy()
+            return Outcome.Done(entries_error(tag, cwd, sizes, "search_index_create_failed", normalized, Some(reason.copy()), node.cause("WorkspaceSearchIndexCreateFailed", "Failed to create the workspace search index for '{normalized}'.", None)))
+        }
+    }
+    if !search {
+        return Outcome.Done(Reply.Value(await spawn(() => index.list(snapshot))))
+    }
+    const q = index.normalize_query(query)
+    return Outcome.Done(Reply.Value(await spawn(() => index.search(snapshot, q, limit))))
+}
+
+fn defect_of<T>(r: Result<T>): Outcome {
+    return Outcome.Defect(r.err()!.message.copy())
+}
+
+/// Runs a method of this slice that is not a stream.
+pub async fn call(w: Workspace, tag: str, payload: json.Value): Outcome {
+    if tag == "projects.listEntries" {
+        return await entries(w, payload, false)
+    }
+    if tag == "projects.searchEntries" {
+        return await entries(w, payload, true)
+    }
+    match fields.object(payload) {
+        Ok(_) => {}
+        Err(e) => return Outcome.Defect(e.message),
+    }
+    if tag == "projects.readFile" {
+        const cwd = fields.text(payload, "cwd") ?? return defect_of(fields.text(payload, "cwd"))
+        const rel = fields.text(payload, "relativePath", max: 512) ?? return defect_of(fields.text(payload, "relativePath", max: 512))
+        return Outcome.Done(await spawn(() => files.read_file(cwd, rel)))
+    }
+    if tag == "projects.writeFile" {
+        const cwd = fields.text(payload, "cwd") ?? return defect_of(fields.text(payload, "cwd"))
+        const rel = fields.text(payload, "relativePath", max: 512) ?? return defect_of(fields.text(payload, "relativePath", max: 512))
+        const contents = fields.text(payload, "contents", min: 0, trim: false) ?? return defect_of(fields.text(payload, "contents", min: 0, trim: false))
+        const base = match fields.optional_text(payload, "baseRevision") {
+            Ok(b) => b,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        const c2 = cwd.copy()
+        const r = await spawn(() => files.write_file(c2, rel, contents, base))
+        await refresh(w, cwd)
+        return Outcome.Done(r)
+    }
+    if tag == "projects.mutateEntry" {
+        const kind_tag = payload.get("_tag").as_text() ?? "".copy()
+        const cwd = fields.text(payload, "cwd") ?? return defect_of(fields.text(payload, "cwd"))
+        var rel = String.new()
+        var to = String.new()
+        var kind = String.new()
+        if kind_tag == "create" || kind_tag == "delete" {
+            rel = fields.text(payload, "relativePath", max: 512) ?? return defect_of(fields.text(payload, "relativePath", max: 512))
+            if kind_tag == "create" {
+                kind = payload.get("kind").as_text() ?? "".copy()
+                if kind != "file" && kind != "directory" {
+                    return Outcome.Defect(issues.at("Expected \"file\" | \"directory\", got {issues.show(payload.get("kind"))}", issues.key("", "kind")))
+                }
+            }
+        } else if kind_tag == "rename" {
+            rel = fields.text(payload, "fromRelativePath", max: 512) ?? return defect_of(fields.text(payload, "fromRelativePath", max: 512))
+            to = fields.text(payload, "toRelativePath", max: 512) ?? return defect_of(fields.text(payload, "toRelativePath", max: 512))
+        } else {
+            return Outcome.Defect("Expected \{ readonly \"_tag\": \"create\", ... \} | \{ readonly \"_tag\": \"rename\", ... \} | \{ readonly \"_tag\": \"delete\", ... \}, got {issues.show(payload)}")
+        }
+        const c2 = cwd.copy()
+        const r = await spawn(() => files.mutate_entry(kind_tag, c2, rel, kind, to))
+        await refresh(w, cwd)
+        return Outcome.Done(r)
+    }
+    if tag == "projects.copyEntry" {
+        const from_cwd = fields.text(payload, "fromCwd") ?? return defect_of(fields.text(payload, "fromCwd"))
+        const from = fields.text(payload, "fromRelativePath", max: 512) ?? return defect_of(fields.text(payload, "fromRelativePath", max: 512))
+        const to_cwd = fields.text(payload, "toCwd") ?? return defect_of(fields.text(payload, "toCwd"))
+        const to = fields.text(payload, "toRelativePath", max: 512) ?? return defect_of(fields.text(payload, "toRelativePath", max: 512))
+        const overwrite = match fields.optional_bool(payload, "overwrite") {
+            Ok(b) => b ?? false,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        const c2 = to_cwd.copy()
+        const r = await spawn(() => files.copy_entry(from_cwd, from, c2, to, overwrite))
+        await refresh(w, to_cwd)
+        return Outcome.Done(r)
+    }
+    if tag == "projects.searchContent" {
+        const cwd = fields.text(payload, "cwd") ?? return defect_of(fields.text(payload, "cwd"))
+        const query = fields.text(payload, "query", max: 512, trim: false) ?? return defect_of(fields.text(payload, "query", max: 512, trim: false))
+        var input = content.Input { cwd: cwd, query: query }
+        match search_options(payload, mut input) {
+            Ok(_) => {}
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return Outcome.Done(await content.search(input, w.rg))
+    }
+    if tag == "filesystem.browse" {
+        const partial = fields.text(payload, "partialPath", max: 512) ?? return defect_of(fields.text(payload, "partialPath", max: 512))
+        const cwd = match fields.optional_text(payload, "cwd", max: 512) {
+            Ok(c) => c,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return Outcome.Done(await spawn(() => browse.browse(partial, cwd)))
+    }
+    if tag == "assets.createUrl" {
+        const resource = match access.decode_input(payload) {
+            Ok(r) => r,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return Outcome.Done(await access.create_url(w.assets, resource))
+    }
+    return Outcome.Defect("Unknown request tag: {tag}")
+}
+
+fn search_options(payload: json.Value, mut input: content.Input): Result<void> {
+    input.regex = fields.optional_bool(payload, "regex")? ?? false
+    input.case_sensitive = fields.optional_bool(payload, "caseSensitive")? ?? false
+    input.whole_word = fields.optional_bool(payload, "wholeWord")? ?? false
+    input.include_glob = fields.optional_text(payload, "includeGlob", max: 256)?
+    input.exclude_glob = fields.optional_text(payload, "excludeGlob", max: 256)?
+    input.max_results = fields.positive_int(payload, "maxResults", 2000, required: false)?
+}
+
+/// `WorkspaceEntries.refresh`: after a write, the index of that workspace is walked again
+/// before it next answers.
+async fn refresh(w: Workspace, cwd: str) {
+    const raw = cwd.copy()
+    const root = await spawn(() => paths.normalize_root(raw))
+    match root {
+        Found(p) => w.indexes.refresh(p),
+        _ => w.indexes.refresh(cwd),
+    }
+}
+
+/// Answers a method of this slice.
+pub async fn answer(w: Workspace, l: Link, own id: String, tag: str, payload: json.Value) {
+    const o = await call(w, tag, payload)
+    l.send(exit_frame(id, o))
+}
+
+// ---- projects.subscribeWorkspaceChanges
+
+/// `WATCH_BATCH_WINDOW`, `WATCH_BATCH_MAX_EVENTS` and `WATCH_BATCH_MAX_PATHS`.
+const BATCH_WINDOW_MS: i64 = 200
+const BATCH_MAX_EVENTS: i64 = 1024
+const BATCH_MAX_PATHS: i64 = 512
+
+/// `normalizeWatchPath`: the path below the root with `/`, or `None` for the root itself,
+/// a path outside it, or one in `.git` or `node_modules`.
+pub fn watch_path(root: str, p: str): String? {
+    const r = node.relative(root, p)
+    if r.len == 0 || r == "." || r.starts_with("..") {
+        return None
+    }
+    for part in r.split("/") {
+        if part == ".git" || part == "node_modules" {
+            return None
+        }
+    }
+    return r
+}
+
+/// `coalesceWatchPaths`: one event for a batch, the paths once each in the order they came.
+pub fn coalesce(paths: [String]): json.Value? {
+    var seen = Set<String>.new()
+    var unique = json.array()
+    for p in paths {
+        if seen.insert(p.copy()) {
+            unique.push(json.text(p))
+        }
+    }
+    if unique.len() == 0 {
+        return None
+    }
+    var v = json.object()
+    if unique.len() > BATCH_MAX_PATHS {
+        v.set("_tag", json.text("overflow"))
+        return v
+    }
+    v.set("_tag", json.text("changes"))
+    v.set("paths", unique)
+    return v
+}
+
+fn overflow(): json.Value {
+    var v = json.object()
+    v.set("_tag", json.text("overflow"))
+    return v
+}
+
+fn watch_error(cwd: str, failure: str, cause: json.Value): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("ProjectWatchError"))
+    e.set("cwd", json.text(cwd))
+    e.set("failure", json.text(failure))
+    e.set("message", json.text("Failed to watch workspace changes in '{cwd}'."))
+    e.set("cause", cause.copy())
+    return e
+}
+
+/// `projects.subscribeWorkspaceChanges`: batches of the paths that changed under a workspace,
+/// gathered for 200 ms from the first change (or 1024 changes), one chunk per Ack.
+pub async fn changes_stream(w: Workspace, l: Link, own id: String, payload: json.Value) {
+    match fields.object(payload) {
+        Ok(_) => {}
+        Err(e) => return l.send(envelope.exit_defect(id, e.message)),
+    }
+    const cwd = fields.text(payload, "cwd") ?? return l.send(envelope.exit_defect(id, fields.text(payload, "cwd").err()!.message.copy()))
+    const raw = cwd.copy()
+    const root = await spawn(() => paths.normalize_root(raw))
+    const normalized = match root {
+        Found(p) => p.copy(),
+        r => {
+            const failure = match r {
+                Missing(_) => "workspace_root_not_found",
+                NotDirectory(_) => "workspace_root_not_found",
+                _ => "watch_failed",
+            }
+            return l.send(envelope.exit_failure(id, watch_error(cwd, failure, paths.root_error(cwd, r) ?? json.object())))
+        }
+    }
+    const n2 = normalized.copy()
+    const real = await spawn(() => node.real_path(n2).ok() ?? n2.copy())
+    const controls = l.open_stream(id)
+    const (sub, changes) = await w.watches.subscribe(real)
+    var queue = json.array()
+    var waiting_ack = false
+    var window: List<String> = []
+    var window_events = 0
+    var deadline = 0
+    while true {
+        if !waiting_ack && queue.len() > 0 {
+            l.send(link.chunk_frame(id, queue))
+            queue = json.array()
+            waiting_ack = true
+        }
+        const wait = if window_events > 0 { deadline - instant.now_ms() } else { 3600000 }
+        var flush = false
+        select {
+            const c = await changes.receive() => {
+                match c {
+                    Some(change) => {
+                        match change {
+                            Lost => queue.push(overflow()),
+                            Paths(ps) => {
+                                for p in ps {
+                                    if const rel = watch_path(real, p) {
+                                        if window_events == 0 {
+                                            deadline = instant.now_ms() + BATCH_WINDOW_MS
+                                        }
+                                        window.push(rel)
+                                        window_events += 1
+                                        if window_events >= BATCH_MAX_EVENTS {
+                                            flush = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            const ctl = await controls.receive() => {
+                if const interrupt = ctl {
+                    if interrupt {
+                        var cause = json.array()
+                        var reason = json.object()
+                        reason.set("_tag", json.text("Interrupt"))
+                        reason.set("fiberId", json.int(0))
+                        cause.push(reason)
+                        var exit = json.object()
+                        exit.set("_tag", json.text("Failure"))
+                        exit.set("cause", cause)
+                        l.send(link.exit_frame(id, exit))
+                        break
+                    }
+                    waiting_ack = false
+                } else {
+                    break
+                }
+            }
+            await time.sleep(if wait > 0 { wait } else { 0 }) => {
+                if window_events > 0 {
+                    flush = true
+                }
+            }
+        }
+        if flush {
+            if const ev = coalesce(window) {
+                queue.push(ev)
+            }
+            window = []
+            window_events = 0
+        }
+    }
+    w.watches.unsubscribe(real, sub)
+    l.close_stream(id)
+}
+
+test "watch paths are below the root, outside .git and node_modules" {
+    assert watch_path("/w", "/w/src/a.ts") == Some("src/a.ts".copy())
+    assert watch_path("/w", "/w") == None
+    assert watch_path("/w", "/w/.git/index") == None
+    assert watch_path("/w", "/w/a/node_modules/x") == None
+    assert watch_path("/w", "/other") == None
+}
+
+test "a batch is one event of unique paths, or overflow" {
+    const ev = coalesce(["a".copy(), "b".copy(), "a".copy()])!
+    assert ev.to_json() == "\{\"_tag\":\"changes\",\"paths\":[\"a\",\"b\"]\}"
+    var many: List<String> = []
+    for i in 0..513 {
+        many.push("f{i}")
+    }
+    assert coalesce(many)!.to_json() == "\{\"_tag\":\"overflow\"\}"
+    assert coalesce([]) == None
+}

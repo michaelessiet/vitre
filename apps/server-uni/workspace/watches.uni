@@ -1,0 +1,169 @@
+//! One watcher per workspace root, shared by everything that follows its changes: the
+//! `projects.subscribeWorkspaceChanges` streams and the search index. As the Node server's
+//! `WorkspaceWatcher` does, the watch is counted: it starts with its first subscriber and stops
+//! with its last, and when the system's watcher fails it is started again after a pause that
+//! doubles from 1 s up to a minute, its subscribers told that changes were lost.
+import time
+@experimental import watch
+
+/// What a subscriber gets: a batch of changes, or that changes were lost.
+pub enum Change {
+    Paths(paths: List<String>)
+    Lost
+}
+
+struct Active {
+    subscribers: Map<i64, Channel<Change>>
+    watcher: watch.Watcher? = None
+}
+
+/// What the lock covers: the roots watched and their subscribers.
+struct Registry {
+    roots: Map<String, Active> = Map<String, Active>.new()
+
+    /// Adds a subscriber; whether the root is new, so its watch must start.
+    fn add(mut self, root: str, id: i64, ch: Channel<Change>): bool {
+        var fresh = false
+        if !self.roots.contains(root) {
+            self.roots[root.copy()] = Active { subscribers: Map<i64, Channel<Change>>.new() }
+            fresh = true
+        }
+        mut a = self.roots[root]
+        a.subscribers[id] = ch
+        return fresh
+    }
+
+    /// Removes a subscriber; the watcher to close when it was the last.
+    fn remove(mut self, root: str, id: i64): watch.Watcher? {
+        if !self.roots.contains(root) {
+            return None
+        }
+        if const ch = self.roots[root].subscribers.remove(id) {
+            ch.close()
+        }
+        if self.roots[root].subscribers.len > 0 {
+            return None
+        }
+        const stop = self.roots[root].watcher.copy()
+        _ = self.roots.remove(root)
+        return stop
+    }
+
+    fn attach(mut self, root: str, w: watch.Watcher): bool {
+        if !self.roots.contains(root) {
+            return false
+        }
+        mut a = self.roots[root]
+        a.watcher = Some(w.copy())
+        return true
+    }
+
+    fn channels(self, root: str): List<Channel<Change>> {
+        var out: List<Channel<Change>> = []
+        if const a = self.roots.get(root) {
+            for _, ch in a.subscribers {
+                out.push(ch)
+            }
+        }
+        return out
+    }
+}
+
+/// The watches, by root. Copies share them.
+pub struct Watches {
+    registry: Mutex<Registry>
+    next_id: Atomic<i64>
+
+    /// Starts following `root` (a real path): its changes, as absolute paths, arrive on the
+    /// channel until `unsubscribe`.
+    pub async fn subscribe(self, root: str): (i64, Channel<Change>) {
+        const id = self.next_id.fetch_add(1)
+        const ch = Channel<Change>.new()
+        const fresh = self.registry.lock().add(root, id, ch)
+        if fresh {
+            run(self.copy(), root.copy()).detach()
+        }
+        return (id, ch)
+    }
+
+    /// Stops a subscriber; the last one stops the watch.
+    pub fn unsubscribe(self, root: str, id: i64) {
+        const stop = self.registry.lock().remove(root, id)
+        if const w = stop {
+            w.copy().close()
+        }
+    }
+
+    fn is_active(self, root: str): bool {
+        return self.registry.lock().roots.contains(root)
+    }
+
+    /// Keeps the watcher so that the last subscriber can close it; false when the watch has
+    /// already stopped.
+    fn attach(self, root: str, w: watch.Watcher): bool {
+        return self.registry.lock().attach(root, w)
+    }
+
+    fn publish(self, root: str, c: Change) {
+        const targets = self.registry.lock().channels(root)
+        for ch in targets {
+            if !ch.is_closed() {
+                ch.send(c.copy())
+            }
+        }
+    }
+}
+
+pub fn new(): Watches {
+    return Watches { registry: Mutex.new(Registry {}), next_id: Atomic.new(1) }
+}
+
+/// The watch loop of one root.
+async fn run(w: Watches, root: String) {
+    var delay = 1000
+    while w.is_active(root) {
+        const r = root.copy()
+        match await spawn(() => watch.open(r, recursive: true, debounce_ms: 20)) {
+            Ok(watcher) => {
+                if !w.attach(root, watcher.copy()) {
+                    watcher.close()
+                    return
+                }
+                delay = 1000
+                while true {
+                    match await watcher.receive() {
+                        Ok(batch) => {
+                            var paths: List<String> = []
+                            var lost = false
+                            for e in batch {
+                                if e.kind == watch.Kind.Rescan {
+                                    lost = true
+                                } else {
+                                    if const from = e.from {
+                                        paths.push(from.copy())
+                                    }
+                                    paths.push(e.path.copy())
+                                }
+                            }
+                            if lost {
+                                w.publish(root, Change.Lost)
+                            }
+                            if paths.len > 0 {
+                                w.publish(root, Change.Paths(paths))
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(e) => eprint("[uni-gateway] cannot watch {root}: {e.message}"),
+        }
+        if !w.is_active(root) {
+            return
+        }
+        // The watcher failed: what it missed is unknown.
+        w.publish(root, Change.Lost)
+        await time.sleep(delay)
+        delay = if delay * 2 > 60000 { 60000 } else { delay * 2 }
+    }
+}

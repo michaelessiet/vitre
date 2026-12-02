@@ -97,21 +97,98 @@ list every environment variable (`os.env` reads one by name), for the login-shel
 hydration Node does at startup; reading the process table (`ps`) is enough for the
 diagnostics.
 
-## Slice 3: workspace
+## Slice 3: workspace (done)
 
 `projects.listEntries`, `projects.readFile`, `projects.writeFile`, `projects.mutateEntry`,
 `projects.copyEntry`, `projects.searchEntries`, `projects.searchContent`,
 `projects.subscribeWorkspaceChanges*`, `filesystem.browse`, `assets.createUrl`, and the
-HTTP routes `/api/assets/*`.
+HTTP route `GET /api/assets/*` (`apps/server-uni/workspace/`, `apps/server-uni/assets/`).
 
-Projects and their roots, the filesystem tree, reading and writing files, content search
-through the bundled `rg` (its JSON output), fuzzy file search, workspace change events, and
-signed asset URLs.
+Workspace roots and the paths inside them, reading and writing files with their revisions,
+creating, renaming, deleting and copying entries, the file index with fuzzy search, content
+search through the bundled `rg`, workspace change events, `filesystem.browse`, and signed asset
+URLs with the project favicon resolver and the route that serves them.
 
-Std gaps: ignore rules on top of `watch` (per workspace); a **fuzzy file
-index** (Node uses `@ff-labs/fff-node`): a scorer in the fzf style and a walker that honours
-`.gitignore`, since `path.walk` does not; streaming HTTP responses of bytes for large assets
-(`http.stream` takes a channel of text, and forwarding holds bodies whole).
+- Std work done for it (uni-lang branch `vitre-std3`):
+  - An experimental **`ignore`** module: git's ignore syntax (`ignore.rules`, verdicts with
+    negation, anchoring, directory-only patterns and `**`), and `ignore.walk`, a tree walk
+    that leaves out what `.gitignore` (in each directory, above the root up to the
+    repository's top, only inside a repository by default), `.ignore`, `.git/info/exclude`,
+    the global excludes file and extra patterns leave out, and hidden names unless asked for;
+    `ignore.repository_root`.
+  - An experimental **`fuzzy`** module: `fuzzy.matcher`, Smith-Waterman with affine gaps whose
+    scores are frizbee's value for value (fff's matcher; checked against `neo_frizbee` 0.10.2
+    on 3,000 needle and path pairs with 0 to 6 typos), and `fuzzy.find`, which ranks a
+    project's files and directories as fff's `mixedSearch` does: the query parser (words,
+    `*.ext`, `!`, globs, `:line`), typos from the query's length, the file name, exact name,
+    entry point, git status and path alignment bonuses, the directory scoring, the merge and
+    its tie breaks.
+  - `file.real_path` (realpath(3), a new runtime call) and `file.is_not_found` /
+    `file.is_permission_denied` for errors of `file`, `fs` and `path`.
+- Checked by `spike_workspace` in `apps/server-uni/scripts/integration.sh`: 110 calls made to
+  Node alone and to the gateway from the same seeded workspaces (a git repository with ignored,
+  changed and untracked files, and a plain folder outside any repository) give the same
+  answers and leave the same files; the asset URLs Node signed are served by the gateway with
+  the same status, type, `etag`, `last-modified` and bytes, and a page's stylesheet beside it,
+  while hidden, escaping and tampered ones are 404; files written by hand reach a
+  `projects.subscribeWorkspaceChanges` subscriber of either server, one chunk per Ack. The
+  fuzzy ranking was also compared with fff's own on 52 queries over `apps/server/src` (about
+  600 files): every score and every hit above the last score of a page is the same.
+
+Decisions:
+
+- **The gateway owns the workspace methods and the file index.** Node's index is no longer
+  asked for anything; its `CheckpointReactor` still calls its own `WorkspaceEntries.refresh`
+  after a turn, which is a no-op without an index. The gateway's index learns of changes from
+  a recursive watch on the workspace instead (`workspace/watches.uni`, shared with the change
+  streams, counted per root as Node's `WorkspaceWatcher` counts it): any change marks the
+  index stale and the next request walks the workspace again, as fff's own watcher keeps
+  fff's index current; a write through the gateway marks it stale at once, as Node's
+  `refresh` does. An index is dropped after 15 idle minutes (`WORKSPACE_INDEX_IDLE_TTL`).
+- **A thread's workspace is read from `state.sqlite`.** `assets.createUrl` for a workspace file
+  names a thread; its workspace is the thread's worktree or its project's root. No RPC gives
+  one thread's worktree (only the shell and thread streams, which carry everything), so the
+  gateway runs the same queries as `getThreadShellById` and `getProjectShellById` on
+  `projection_threads` and `projection_projects`, read only, in Node's database (WAL, so
+  both may use it). Node still writes the projections until slice 6, which moves them here.
+- **Asset URLs are interchangeable.** The gateway signs with the same `asset-access-signing-key`
+  secret and the same claims, so a URL either server issued is served by the other, and the
+  route answers with Effect's file-response headers (`etag`, `last-modified`,
+  `content-type` as the `mime` package gives it).
+- **Content search runs Node's `rg`.** The gateway finds `@vscode/ripgrep` from the server
+  entry as Node's `import` does, and runs it with the same arguments, the same cap, window and
+  20 s limit (`VITRE_GATEWAY_RG` overrides it).
+- **The project favicon moved with the assets** (`ProjectFaviconResolver` and the `iconPath` of
+  `t3.json`), since only `assets.createUrl` uses it.
+
+What still differs from Node, and why:
+
+- **Ties in search.** fff sorts with Rust's unstable sorts in two places (a partial sort when
+  more than 100 files or folders match, and the merge of files and folders when more than 20
+  are merged), so the order of hits with the same score there is fff's own accident; the
+  gateway keeps them in path order. Scores, totals and the hits above the last score of a page
+  agree.
+- **fff's watcher.** fff updates its index from its own watcher; the gateway walks again. Where
+  fff's watcher and walk disagree the answers differ: in a folder that is not a repository,
+  files made after the first walk that the walk leaves out (hidden ones) enter fff's index
+  anyway; a file a copy overwrote is sometimes lost from Node's index until the next walk; new
+  files rank first among ties in fff. The spike keeps clear of these.
+- **Git status** comes from `git status --porcelain` rather than libgit2; a rename in the work
+  tree (which porcelain does not report) does not get fff's "changed" bonus.
+- **Query constraints.** `type:` and `status:` words are dropped rather than applied, and globs
+  are simpler than fff's (`*`, `**` and `?`).
+- **The ignored-entries supplement** lists the folders it expands in sorted order, where Node's
+  `readdir` gives the file system's order; it shows only in the order of supplement hits.
+- **`localeCompare`** is exact for ASCII; other characters sort after letters by code point,
+  where ICU folds accents.
+- **Error causes** carry Node's system error text, made from the Uni error's reason
+  (`ENOENT: no such file or directory, realpath '/x'`), exact for the common errors and close
+  for the rest; a session without a method's scope is told so before its payload is checked,
+  where Node checks the payload first.
+- **Assets** are read whole into the response, not streamed, and have no range requests.
+
+Left for later: fff's scan timeout (`WorkspaceSearchIndexScanTimedOut` after 15 s) is not
+reproduced, and the watcher, like Node's, takes one inotify watch per folder of a workspace.
 
 ## Slice 4: VCS and git
 
@@ -202,15 +279,15 @@ that use them.
 
 ## Std gaps at a glance
 
-| Gap                                                                                | Needed by |
-| ---------------------------------------------------------------------------------- | --------- |
-| File watching (FSEvents, inotify): done in slice 2 (`watch`); ignore rules for 3   | 2, 3      |
-| PTY, and async reads of a raw file descriptor                                      | 5         |
-| Fuzzy file index; `.gitignore`-aware walking                                       | 3         |
-| Unified-diff parser                                                                | 4, 6      |
-| Child processes in a new process group or session                                  | 4, 5, 6   |
-| Streaming HTTP bodies: byte responses on the server, response bodies on the client | 3, 6      |
-| Generated contract types and decoders from `contracts.gen.json`                    | 2 to 7    |
-| Listing the environment                                                            | 2b        |
-| The remote address of an HTTP request (sessions record the client's address)       | auth      |
-| Async code in `test` blocks (today: check programs under `apps/server-uni/checks`) | all       |
+| Gap                                                                                                        | Needed by |
+| ---------------------------------------------------------------------------------------------------------- | --------- |
+| File watching (FSEvents, inotify): done in slice 2 (`watch`)                                               | 2, 3      |
+| Ignore rules and walking (`ignore`), a fuzzy matcher (`fuzzy`), `file.real_path`: done                     | 3         |
+| PTY, and async reads of a raw file descriptor                                                              | 5         |
+| Unified-diff parser                                                                                        | 4, 6      |
+| Child processes in a new process group or session                                                          | 4, 5, 6   |
+| Streaming HTTP bodies: byte responses on the server (assets are sent whole), response bodies on the client | 3, 6      |
+| Generated contract types and decoders from `contracts.gen.json`                                            | 2 to 7    |
+| Listing the environment                                                                                    | 2b        |
+| The remote address of an HTTP request (sessions record the client's address)                               | auth      |
+| Async code in `test` blocks (today: check programs under `apps/server-uni/checks`)                         | all       |
