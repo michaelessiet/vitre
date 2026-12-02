@@ -1,0 +1,89 @@
+//! The RPC methods the gateway answers itself. Every other method goes to the Node child.
+//!
+//! Each method names the scope it needs, as `RPC_REQUIRED_SCOPE` in `apps/server/src/ws.ts`
+//! does; a session without it gets `EnvironmentAuthorizationError`. A later slice adds a method
+//! here by giving its tag, its scope and its handler, and the gateway stops forwarding it.
+import auth.service.{Session}
+import json
+import rpc.envelope
+
+/// The native methods, each as its tag and the scope a session needs to call it, in the order
+/// of `packages/contracts/src/rpc.ts`.
+const METHODS: [(str, str); 1] = [("server.probe", "orchestration:read")]
+
+/// The scope a native method needs, or `None` for a method the gateway forwards.
+fn scope_of(tag: str): str? {
+    const all = METHODS
+    for (t, scope) in all {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    return None
+}
+
+/// Whether the gateway answers this method itself.
+pub fn handles(tag: str): bool {
+    return scope_of(tag) != None
+}
+
+/// The tags of the native methods.
+pub fn tags(): List<String> {
+    var out: List<String> = []
+    const all = METHODS
+    for (t, _) in all {
+        out.push(t.copy())
+    }
+    return out
+}
+
+/// `EnvironmentAuthorizationError` in `packages/contracts/src/auth.ts`.
+fn authorization_error(scope: str): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("EnvironmentAuthorizationError"))
+    e.set("message", json.text("The authenticated token is missing required scope: {scope}."))
+    e.set("requiredScope", json.text(scope))
+    return e
+}
+
+/// The `Exit` frame answering a request for a native method.
+pub fn answer(request_id: str, tag: str, payload: json.Value, session: Session): String {
+    const scope = scope_of(tag) ?? return envelope.exit_defect(request_id, "Unknown request tag: {tag}")
+    if !session.has_scope(scope) {
+        return envelope.exit_failure(request_id, authorization_error(scope))
+    }
+    if tag == "server.probe" {
+        return envelope.exit_success(request_id, probe(payload))
+    }
+    return envelope.exit_defect(request_id, "Unknown request tag: {tag}")
+}
+
+/// `server.probe`: an authenticated round trip that touches nothing else, answered `{}`
+/// (`ServerProbeSuccess`). The app uses it to tell a live connection from a stale one.
+fn probe(payload: json.Value): json.Value {
+    return json.object()
+}
+
+fn session_with(scopes: [str]): Session {
+    var s: List<String> = []
+    for x in scopes {
+        s.push(x.copy())
+    }
+    return Session { session_id: "s", subject: "desktop-bootstrap", method: "bearer-access-token", scopes: s }
+}
+
+test "server.probe is answered here, and other methods are not" {
+    assert handles("server.probe")
+    assert !handles("server.getConfig")
+    assert tags() == ["server.probe"]
+}
+
+test "server.probe answers an empty object" {
+    const out = answer("3", "server.probe", json.object(), session_with(["orchestration:read"]))
+    assert out == "\{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\}\}\}"
+}
+
+test "a session without the scope is refused as Node refuses it" {
+    const out = answer("4", "server.probe", json.object(), session_with(["terminal:operate"]))
+    assert out == "\{\"_tag\":\"Exit\",\"requestId\":\"4\",\"exit\":\{\"_tag\":\"Failure\",\"cause\":[\{\"_tag\":\"Fail\",\"error\":\{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"The authenticated token is missing required scope: orchestration:read.\",\"requiredScope\":\"orchestration:read\"\}\}]\}\}"
+}

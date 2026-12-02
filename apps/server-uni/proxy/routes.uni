@@ -1,0 +1,110 @@
+//! Request ids between one app connection and its upstream connection to the Node child.
+//!
+//! The gateway numbers the requests it forwards with ids of its own, and maps the child's
+//! answers back to the app's ids. With one upstream connection per app connection the ids
+//! would not clash today, but the gateway will make requests of its own to the child (a
+//! native method that still needs data only Node has), and later several app connections may
+//! share one upstream; both need ids the app cannot choose.
+import rpc.envelope
+
+pub struct Routes {
+    next_id: i64 = 1
+    /// Upstream id to the app's id, for every request still open.
+    to_client: Map<String, String> = Map<String, String>.new()
+    /// The app's id to the upstream id.
+    to_upstream: Map<String, String> = Map<String, String>.new()
+
+    /// A new upstream id for a request the app sent with `client_id`.
+    pub fn open(mut self, client_id: str): String {
+        const id = "{self.next_id}"
+        self.next_id += 1
+        if const old = self.to_upstream.get(client_id) {
+            const stale = old.copy()
+            _ = self.to_client.remove(stale)
+        }
+        self.to_client[id] = client_id.copy()
+        self.to_upstream[client_id] = id.copy()
+        return id
+    }
+
+    /// The upstream id of a request the app has open.
+    pub fn upstream_of(self, client_id: str): String? {
+        return self.to_upstream.get(client_id).copy()
+    }
+
+    /// The app's id for an upstream id.
+    pub fn client_of(self, upstream_id: str): String? {
+        return self.to_client.get(upstream_id).copy()
+    }
+
+    /// Forgets a request that has ended; its app id.
+    pub fn close(mut self, upstream_id: str): String? {
+        const client = self.to_client.remove(upstream_id)?
+        _ = self.to_upstream.remove(client)
+        return client
+    }
+
+    /// How many forwarded requests are open.
+    pub fn open_count(self): i64 {
+        return self.to_client.len
+    }
+}
+
+/// A frame from the child, as the app should get it: request ids mapped back, finished
+/// requests forgotten. `None` when nothing in it is for the app, as a `Pong` (the gateway
+/// answers the app's pings itself) or an answer to a request the app did not make.
+pub fn to_client(mut routes: Routes, frame: str): Result<String?> {
+    const ms = envelope.messages(frame)?
+    var out: List<String> = []
+    for m in ms {
+        const tag = m.tag(frame)
+        if tag == "Chunk" || tag == "Exit" {
+            const up = m.text(frame, "requestId") ?? continue
+            const client = if tag == "Exit" { routes.close(up) } else { routes.client_of(up) }
+            if const id = client {
+                out.push(m.with_field(frame, "requestId", envelope.quote(id)))
+            }
+        } else if tag != "Pong" {
+            out.push(frame[m.span.start..m.span.end].copy())
+        }
+    }
+    if out.len == 0 {
+        return Ok(None)
+    }
+    if out.len == 1 {
+        return out.pop()
+    }
+    return Some("[{out.join(",")}]")
+}
+
+test "ids are mapped both ways and forgotten at the end" {
+    var r = Routes {}
+    const a = r.open("1")
+    const b = r.open("2")
+    assert a != b
+    assert r.upstream_of("1") == Some(a.copy())
+    assert r.client_of(b) == Some("2".copy())
+    assert r.close(a) == Some("1".copy())
+    assert r.upstream_of("1") == None
+    assert r.open_count() == 1
+}
+
+test "the child's answers reach the app under its own ids" {
+    var r = Routes {}
+    const up = r.open("41")
+    const chunk = "\{\"_tag\":\"Chunk\",\"requestId\":\"{up}\",\"values\":[1,2.50]\}"
+    assert to_client(mut r, chunk)? == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"41\",\"values\":[1,2.50]\}")
+    const exit = "\{\"_tag\":\"Exit\",\"requestId\":\"{up}\",\"exit\":\{\"_tag\":\"Success\",\"value\":null\}\}"
+    assert to_client(mut r, exit)? == Some("\{\"_tag\":\"Exit\",\"requestId\":\"41\",\"exit\":\{\"_tag\":\"Success\",\"value\":null\}\}")
+    assert r.open_count() == 0
+    // The request has ended: a late answer goes nowhere.
+    assert to_client(mut r, exit)? == None
+}
+
+test "connection-level messages pass, pongs do not" {
+    var r = Routes {}
+    assert to_client(mut r, "\{\"_tag\":\"Pong\"\}")? == None
+    assert to_client(mut r, "\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")? == Some("\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")
+    const a = r.open("7")
+    assert to_client(mut r, "[\{\"_tag\":\"Pong\"\},\{\"_tag\":\"Chunk\",\"requestId\":\"{a}\",\"values\":[]\}]")? == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[]\}")
+}

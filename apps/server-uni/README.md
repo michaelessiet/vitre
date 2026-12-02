@@ -1,0 +1,143 @@
+# Vitre server gateway (Uni)
+
+The start of the rewrite of Vitre's Node sidecar (`apps/server`) in
+[Uni](https://github.com/michaelessiet/uni-lang). It is a **strangler gateway**: the app talks
+to it exactly as it talks to the Node sidecar, it answers what has been rewritten, and it runs
+the Node server as a child on a private port for everything else. Each slice of the rewrite
+moves more methods into Uni while the app keeps working. The roadmap is
+[docs/uni-sidecar.md](../../docs/uni-sidecar.md).
+
+```
+Vitre app ──HTTP + /ws──▶ vitre-server (Uni, 127.0.0.1:<app port>)
+                            ├─ native: readiness, /oauth/token, /api/auth/websocket-ticket,
+                            │          /ws (Effect-RPC envelopes, Ping), server.probe
+                            └─ forwards the rest ──HTTP + /ws──▶ node apps/server (127.0.0.1:<private port>)
+```
+
+## What it does today (slice 1)
+
+- **Startup.** Reads the bootstrap envelope from standard input (`--bootstrap-fd 0`), makes
+  the folders under the Vitre home, the signing secret (`userdata/secrets/server-signing-key.bin`)
+  and the environment id exactly as Node would, starts the Node child with an envelope of its
+  own, waits for its readiness line, then listens on the app's port and prints
+  `VITRE_BACKEND_READY_V1` when `VITRE_READY_SIGNAL=1`.
+- **HTTP.** `GET /.well-known/t3/environment` (the same descriptor JSON),
+  `POST /oauth/token` for the desktop bootstrap token, and `POST /api/auth/websocket-ticket`
+  for bearer tokens. Every other request, and any credential the gateway does not handle
+  (pairing links, DPoP, cookies), is forwarded to Node unchanged.
+- **Tokens.** Session tokens and WebSocket tickets are signed byte for byte as Node signs them
+  (`auth/tokens.uni` tests against tokens Node made), and sessions are rows in Node's
+  `auth_sessions` table in `userdata/state.sqlite`. A token either server issues is valid on
+  the other.
+- **`/ws`.** Ticket (or bearer) authentication before the upgrade, with Node's 401 bodies. Then
+  the gateway is the app's Effect-RPC server: it answers `Ping` and the native methods
+  (`rpc/native.uni`), and relays everything else over its own `/ws` connection to Node for the
+  same session, renumbering request ids and passing `Ack`, `Interrupt` and `Eof` through.
+  Forwarded frames are never re-encoded; only the id is rewritten in place.
+- **Supervision.** SIGTERM or SIGINT stops the Node child (SIGTERM, then SIGKILL after 500 ms)
+  and exits 0. If the Node child dies, the gateway exits 1 and the app's supervisor restarts
+  both. The child stays in the gateway's process group, so the app's group SIGTERM reaches it.
+
+### Why the Node child gets its own token
+
+The gateway gives Node a fresh random bootstrap token, never the app's. Only the gateway
+accepts the app's credential, so nothing that finds Node's private port can use it, and the
+child's token changes with every start. The gateway does not need Node's token to talk to it:
+for each app connection it signs a WebSocket ticket for the app's own session (the two servers
+share the signing key and the sessions table), so Node sees the real session connect, check its
+scopes and disconnect.
+
+## Layout
+
+| Path                                  |                                                                |
+| ------------------------------------- | -------------------------------------------------------------- |
+| `main.uni`                            | Startup, the Node child's lifecycle, signals                   |
+| `boot/bootstrap.uni`                  | The bootstrap envelope, the home folder and its derived paths  |
+| `boot/secrets.uni`                    | The secret store (`userdata/secrets/<name>.bin`)               |
+| `auth/tokens.uni`                     | Session and WebSocket token signing and verification           |
+| `auth/sessions.uni`                   | The `auth_sessions` table                                      |
+| `auth/service.uni`                    | The token exchange and credential checks (`EnvironmentAuth`)   |
+| `auth/client.uni`, `auth/instant.uni` | Client metadata; `toISOString` time text                       |
+| `web/routes.uni`                      | The router, native HTTP handlers, the `/ws` guard              |
+| `web/environment.uni`                 | The environment descriptor                                     |
+| `rpc/envelope.uni`                    | Effect-RPC envelopes: a scanner for top-level fields, encoders |
+| `rpc/connection.uni`                  | One app connection: routing, the writer and the upstream pump  |
+| `rpc/native.uni`                      | The native method table, with each method's scope              |
+| `proxy/child.uni`                     | Starting and stopping the Node child                           |
+| `proxy/forward.uni`                   | Forwarding HTTP requests                                       |
+| `proxy/routes.uni`                    | Request id mapping between the app and Node                    |
+| `checks/`                             | Check programs for async code (Uni `test` blocks cannot await) |
+| `scripts/`                            | Build, test and integration scripts                            |
+
+A later slice adds a native method by adding its tag and scope to `rpc/native.uni` with a
+handler; a native HTTP route goes in `web/routes.uni`.
+
+## Building
+
+You need a Uni compiler whose standard library has `http.listen(..., host)` and
+`Router.websocket_with_request`, and the fix for method calls on another module's constants
+(uni-lang branch `vitre-std`; build it with `cargo build --release` in `compiler/`).
+
+```sh
+UNI=/path/to/uni-lang/compiler/target/release/uni apps/server-uni/scripts/build.sh
+# or from the repo root: UNI=... pnpm run build:server-uni
+```
+
+This writes `apps/server-uni/build/vitre-server`, a release build of about 600 KB.
+
+## Running
+
+The app starts it in place of Node in either of two ways:
+
+```sh
+# 1. No code change: the gateway as the "Node binary". The entry argument is ignored unless
+#    it is a .mjs/.js file, which then becomes the Node child's entry.
+VITRE_NODE=$PWD/apps/server-uni/build/vitre-server \
+VITRE_SERVER_ENTRY=$PWD/apps/server/dist/bin.mjs vp run dev:vitre
+
+# 2. As a native sidecar binary (crates/vitre-sidecar): `<binary> --bootstrap-fd 0`, with the
+#    app's Node binary and server entry passed on as VITRE_GATEWAY_NODE and
+#    VITRE_GATEWAY_SERVER_ENTRY.
+VITRE_SIDECAR_BINARY=$PWD/apps/server-uni/build/vitre-server vp run dev:vitre
+```
+
+By hand:
+
+```sh
+echo '{"mode":"desktop","noBrowser":true,"port":4777,"t3Home":"/tmp/vitre-home","host":"127.0.0.1","desktopBootstrapToken":"0123abcd","tailscaleServeEnabled":false,"tailscaleServePort":443}' |
+  VITRE_GATEWAY_SERVER_ENTRY=apps/server/dist/bin.mjs VITRE_READY_SIGNAL=1 \
+  apps/server-uni/build/vitre-server --bootstrap-fd 0
+```
+
+| Variable                     |                                                               |
+| ---------------------------- | ------------------------------------------------------------- |
+| `VITRE_GATEWAY_SERVER_ENTRY` | The Node server for the child (`apps/server/dist/bin.mjs`)    |
+| `VITRE_GATEWAY_NODE`         | The Node binary for the child; `node` on `PATH` by default    |
+| `VITRE_READY_SIGNAL=1`       | Print the readiness line                                      |
+| `VITRE_GATEWAY_TRACE=1`      | Log on stderr whether each RPC request is native or forwarded |
+| `T3CODE_HOME`                | Overrides the envelope's `t3Home`, as for Node                |
+
+## Testing
+
+```sh
+# Unit tests in every module, then the check programs.
+UNI=... apps/server-uni/scripts/test.sh
+
+# Live: the gateway with the real Node server as its child, started as vitre-sidecar starts
+# the sidecar. Needs Node 24, `pnpm --filter t3 build:bundle`, cargo and python3.
+UNI=... apps/server-uni/scripts/integration.sh
+```
+
+The integration script runs `cargo run -p vitre-rpc --example spike_gateway`, which asserts
+(a) a native method, (b) a forwarded method, (c) a stream paced by Acks and (d) `Interrupt`
+through the gateway, then the app's own spikes (`spike_rpc`, `spike_typed`, `spike_client`)
+with the gateway in Node's place, then (e) `scripts/shutdown_check.py`: SIGTERM to the gateway
+alone, SIGTERM to its process group, and the Node child dying.
+
+## Limits of this slice
+
+- Browser sessions are the Node server's: its cookie name has the child's port in it, so a
+  cookie set through the gateway does not authenticate. The desktop app uses bearer tokens.
+- Forwarded HTTP bodies are held whole, in both directions.
+- `VITE_DEV_SERVER_URL` dev servers (state under `dev/`) are not supported; the desktop app
+  never starts one.

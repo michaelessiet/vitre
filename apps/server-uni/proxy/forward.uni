@@ -1,0 +1,91 @@
+//! HTTP requests the gateway does not answer itself go to the Node child unchanged: the same
+//! method, target, headers (but those for one connection only) and body, and its answer comes
+//! back the same way. Bodies are held whole; the routes the app uses this way
+//! (`/api/orchestration/*`, `/api/assets/*`, the rest of `/api/auth/*`) answer in one piece.
+import http
+import json
+
+/// Headers that belong to one connection (RFC 9110 section 7.6.1), or that the HTTP client
+/// writes itself, and so are not passed on.
+const HOP_HEADERS: [str; 11] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "host", "content-length", "expect", "accept-encoding"]
+
+/// Response headers the server writes itself.
+const OWN_RESPONSE_HEADERS: [str; 6] = ["connection", "keep-alive", "transfer-encoding", "content-length", "date", "content-encoding"]
+
+pub fn is_hop_header(name: str): bool {
+    return HOP_HEADERS.contains(name)
+}
+
+/// The Node child's HTTP side.
+pub struct Upstream {
+    pub port: i64
+    /// Keeps connections to the child open between requests. Redirects are passed back to the
+    /// app, not followed, and a slow answer is waited for as long as it takes.
+    client: http.Client
+
+    /// `http://127.0.0.1:<port>`.
+    pub fn base_url(self): String {
+        return "http://127.0.0.1:{self.port}"
+    }
+
+    /// The child's answer to `req`, or 502 when it cannot be reached.
+    pub async fn forward(self, req: http.Request): http.Response {
+        var headers = Map<String, String>.new()
+        for name, value in req.headers {
+            if !is_hop_header(name) {
+                headers[name] = value.copy()
+            }
+        }
+        const url = "{self.base_url()}{req.target}"
+        match await self.client.send(req.method, url, headers, req.body) {
+            Ok(res) => return answer(res),
+            Err(e) => {
+                var v = json.object()
+                v.set("error", json.text("the Node server did not answer: {e.message}"))
+                return http.json(502, v)
+            }
+        }
+    }
+}
+
+/// The child's response, as the gateway's own.
+fn answer(res: http.Response): http.Response {
+    var out = http.bytes(res.status, res.body, res.header("content-type") ?? "application/octet-stream".copy())
+    for name, value in res.headers {
+        if !OWN_RESPONSE_HEADERS.contains(name) {
+            out.headers[name] = value.copy()
+        }
+    }
+    if res.header("content-type") == None {
+        _ = out.headers.remove("content-type")
+    }
+    for c in res.cookies {
+        out.cookies.push(c.copy())
+    }
+    return out
+}
+
+pub fn upstream(port: i64): Upstream {
+    return Upstream { port: port, client: http.Client { max_redirects: 0, total_timeout_ms: 0, timeout_ms: 300000, max_body: 0, connect_timeout_ms: 5000 } }
+}
+
+test "headers for one connection are not passed on" {
+    assert is_hop_header("connection")
+    assert is_hop_header("host")
+    assert !is_hop_header("authorization")
+    assert !is_hop_header("content-type")
+}
+
+test "an answer keeps its status, headers and body" {
+    var res = http.bytes(201, "\{\}".bytes().to_list(), "application/json")
+    res.headers["cache-control"] = "no-store".copy()
+    res.headers["content-length"] = "2".copy()
+    const out = answer(res)
+    assert out.status == 201
+    assert out.header("cache-control") == Some("no-store".copy())
+    assert out.header("content-length") == None
+    assert out.text() == "\{\}"
+    var bare = http.empty(204)
+    const none = answer(bare)
+    assert none.header("content-type") == None
+}

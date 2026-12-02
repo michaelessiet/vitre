@@ -1,0 +1,182 @@
+// The Vitre server gateway: the start of the Node sidecar's rewrite in Uni.
+//
+// The desktop app starts it as it starts the Node sidecar (`crates/vitre-sidecar`): the
+// bootstrap envelope on standard input, `VITRE_BACKEND_READY_V1` on standard output once it
+// serves, SIGTERM to stop. It owns the app's port: it answers `/ws`, the auth routes and the
+// RPC methods written in Uni so far, and passes everything else to the existing Node server,
+// which it runs as a child on a private port. Each slice of the rewrite moves more methods
+// here (docs/uni-sidecar.md).
+//
+// Usage: vitre-server [ENTRY] --bootstrap-fd 0
+//   VITRE_GATEWAY_SERVER_ENTRY  the Node server to run as the child,
+//                               apps/server/dist/bin.mjs; else ENTRY when it is a .mjs
+//                               or .js file (the app's VITRE_SERVER_ENTRY), which is
+//                               otherwise ignored
+//   VITRE_GATEWAY_NODE          the Node binary for the child (default: node on PATH)
+//   VITRE_READY_SIGNAL=1        print the readiness line
+//   VITRE_GATEWAY_TRACE=1       log where each RPC request goes
+import auth.instant
+import auth.service
+import auth.sessions
+import boot.bootstrap
+import boot.bootstrap.{Paths}
+import boot.secrets
+import fs
+import http
+import io
+import os
+import proxy.child
+import proxy.forward
+import signal
+import time
+import web.environment
+import web.routes
+
+/// What setting up the home folder gives: the signing key and the descriptor's JSON.
+struct Prepared {
+    secret: List<u8>
+    descriptor: String
+}
+
+/// The folders, the signing key and the environment id, made before the Node child starts,
+/// as Node would make them, so that both read the same ones.
+@blocking
+fn prepare(paths: Paths, cwd: str, desktop: bool): Result<Prepared> {
+    bootstrap.ensure_dirs(paths)?
+    const store = secrets.open(paths.secrets_dir)?
+    const secret = store.get_or_create_random(secrets.SIGNING_SECRET_NAME, 32)?
+    const id = environment.environment_id(paths.environment_id_path)?
+    const (os, arch) = environment.platform()
+    const label = environment.label(os, cwd)
+    return Prepared { secret: secret, descriptor: environment.descriptor(id, label, os, arch, desktop) }
+}
+
+/// The Node server to run as the child.
+@blocking
+fn child_config(): Result<child.Config> {
+    const node = os.env("VITRE_GATEWAY_NODE") ?? "node".copy()
+    if const entry = os.env("VITRE_GATEWAY_SERVER_ENTRY") {
+        return child.Config { node: node, entry: entry }
+    }
+    const args = os.args()
+    for a in args[1..args.len] {
+        if (a.ends_with(".mjs") || a.ends_with(".js")) && fs.exists(a) {
+            return child.Config { node: node, entry: a.copy() }
+        }
+    }
+    return error("no Node server to run: set VITRE_GATEWAY_SERVER_ENTRY to apps/server/dist/bin.mjs")
+}
+
+fn fail(message: str) {
+    eprint("[uni-gateway] {message}")
+    os.exit(1)
+}
+
+async fn main() {
+    const started = instant.now_ms()
+    // Caught from here on, so that a stop during startup takes the child down too.
+    const stop = signal.shutdown() ?? return fail("cannot listen for signals")
+
+    const line = await spawn(() => io.read_line()) ?? return fail("no bootstrap envelope on standard input")
+    const boot = match bootstrap.parse(line) {
+        Ok(b) => b,
+        Err(e) => return fail("bad bootstrap envelope: {e.message}"),
+    }
+    const cwd = os.cwd() ?? "/".copy()
+    const home = os.env("HOME") ?? "/".copy()
+    const base = bootstrap.resolve_base_dir(os.env("T3CODE_HOME"), boot.t3_home.copy(), home, cwd)
+    const paths = bootstrap.derive(base)
+    const p2 = paths.copy()
+    const cwd2 = cwd.copy()
+    const prepared = match await spawn(() => prepare(p2, cwd2, true)) {
+        Ok(p) => p,
+        Err(e) => return fail("cannot prepare {base}: {e.message}"),
+    }
+    const cfg = match await spawn(() => child_config()) {
+        Ok(c) => c,
+        Err(e) => return fail(e.message),
+    }
+
+    // The Node child, with a token of its own: the app's token is accepted by the gateway only.
+    const port = child.free_port() ?? return fail("no free port for the Node server")
+    const envelope = bootstrap.child_envelope(boot, port, base, child.internal_token())
+    const starting = match await child.start(cfg, port, envelope) {
+        Ok(c) => c,
+        Err(e) => return fail("cannot start the Node server ({cfg.node} {cfg.entry}): {e.message}"),
+    }
+    const node = starting.child.copy()
+    var ready: child.NodeChild? = None
+    select {
+        const r = await starting.wait_ready() => {
+            match r {
+                Ok(c) => ready = Some(c.copy()),
+                Err(e) => return fail(e.message),
+            }
+        }
+        _ = await stop.receive() => {
+            await child.stop(node, 500)
+            os.exit(0)
+        }
+        await time_limit() => {
+            await child.stop(node, 500)
+            return fail("the Node server was not ready within {child.READY_TIMEOUT_MS / 1000} s")
+        }
+    }
+
+    // Node has migrated the database by now.
+    const repo = match await sessions.open(paths.db_path) {
+        Ok(r) => r,
+        Err(e) => {
+            await child.stop(node, 500)
+            return fail("cannot open {paths.db_path}: {e.message}")
+        }
+    }
+    const gw = shared routes.Gateway {
+        auth: service.new(prepared.secret, boot.desktop_bootstrap_token, started, repo),
+        upstream: forward.upstream(port),
+        descriptor: prepared.descriptor,
+        trace: os.env("VITRE_GATEWAY_TRACE") == Some("1".copy()),
+    }
+    const config = http.Config { max_body: 67108864, ws_max_message: 268435456, idle_timeout_ms: 300000, shutdown_timeout_ms: 500 }
+    const server = match http.listen(boot.port, config, host: boot.host) {
+        Ok(s) => s,
+        Err(e) => {
+            await child.stop(node, 500)
+            return fail("cannot listen on {boot.host}:{boot.port}: {e.message}")
+        }
+    }
+    const serving = server.serve(routes.router(gw))
+    if os.env("VITRE_READY_SIGNAL") == Some("1".copy()) {
+        io.write("{child.READY_LINE}\n")
+        io.flush()
+    }
+    // Only now does the child's output go on, so the readiness line is a line of its own.
+    if const c = ready {
+        c.copy().forward_output().detach()
+    }
+    eprint("[uni-gateway] serving on http://{boot.host}:{boot.port}, Node child on 127.0.0.1:{port}")
+
+    select {
+        const sig = await stop.receive() => {
+            eprint("[uni-gateway] {sig.ok()!}: stopping")
+            server.stop()
+            await child.stop(node, 500)
+            os.exit(0)
+        }
+        const status = await node.wait() => {
+            // Without the child most methods cannot be answered: exit, and the app's supervisor
+            // starts the gateway and its child again.
+            const why = if const s = status.ok() { "{s}" } else { "unknown status" }
+            server.stop()
+            fail("the Node server stopped ({why})")
+        }
+        const done = await serving => {
+            await child.stop(node, 500)
+            fail("the server stopped: {done.err()?.message ?? "no error"}")
+        }
+    }
+}
+
+async fn time_limit() {
+    await time.sleep(child.READY_TIMEOUT_MS)
+}

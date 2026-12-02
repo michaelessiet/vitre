@@ -1,0 +1,227 @@
+//! One app connection on `/ws`. The gateway is the Effect-RPC server the app talks to: it
+//! answers `Ping` and the native methods itself, and relays everything else over its own
+//! connection to the Node child, which it opens for the same session.
+//!
+//! Three tasks share the connection. This one reads the app's frames and decides where each
+//! message goes (`plan`); a writer task sends every frame for the app, so frames from the two
+//! sources never interleave; a pump task reads the child's frames and maps their ids back.
+//! Streams keep Effect's pacing end to end: the child sends one `Chunk` and waits for the
+//! app's `Ack`, which the gateway passes on under the child's id; `Interrupt` goes the same way.
+import auth.instant
+import auth.service.{Session}
+import http
+import json
+import proxy.routes.{Routes}
+import proxy.routes as id_routes
+import rpc.envelope
+import rpc.native
+import web.routes.{Gateway}
+
+/// The largest message either side may send. Shell snapshots can be large; the app's own
+/// client sets no limit.
+pub const MAX_MESSAGE: i64 = 268435456
+
+/// A frame for the app, or the end of its connection.
+enum Outgoing {
+    Frame(text: String)
+    Close(code: i64)
+}
+
+/// Where a message from the app goes.
+pub enum Action {
+    /// To the Node child, already carrying the child's request id.
+    ToUpstream(text: String)
+    /// Straight back to the app.
+    ToClient(text: String)
+}
+
+/// What to do with one frame from the app. Requests for native methods are answered here,
+/// `Ping` is answered with `Pong`, and the rest goes upstream with the request ids mapped.
+pub fn plan(frame: str, mut ids: Routes, session: Session, trace: bool): List<Action> {
+    var out: List<Action> = []
+    const ms = match envelope.messages(frame) {
+        Ok(ms) => ms,
+        Err(e) => {
+            out.push(Action.ToClient(envelope.defect("SyntaxError", e.message)))
+            return out
+        }
+    }
+    for m in ms {
+        const tag = m.tag(frame)
+        if tag == "Request" {
+            const maybe_id = m.text(frame, "id")
+            if maybe_id == None {
+                out.push(Action.ToClient(envelope.defect_text("Invalid request id: {m.raw(frame, "id")}")))
+                continue
+            }
+            const id = maybe_id ?? "".copy()
+            const method = m.text(frame, "tag") ?? "".copy()
+            if native.handles(method) {
+                const payload = json.parse(m.raw(frame, "payload")).ok() ?? json.Value.Null
+                if trace {
+                    eprint("[uni-gateway] native {method} #{id}")
+                }
+                out.push(Action.ToClient(native.answer(id, method, payload, session)))
+            } else {
+                const up = ids.open(id)
+                if trace {
+                    eprint("[uni-gateway] forward {method} #{id} as #{up}")
+                }
+                out.push(Action.ToUpstream(m.with_field(frame, "id", envelope.quote(up))))
+            }
+        } else if tag == "Ack" || tag == "Interrupt" {
+            const rid = m.text(frame, "requestId") ?? continue
+            if const up = ids.upstream_of(rid) {
+                if trace && tag == "Interrupt" {
+                    eprint("[uni-gateway] interrupt #{rid} as #{up}")
+                }
+                out.push(Action.ToUpstream(m.with_field(frame, "requestId", envelope.quote(up))))
+            }
+        } else if tag == "Ping" {
+            out.push(Action.ToClient(envelope.pong()))
+        } else {
+            // `Eof`, and tags this gateway does not know, which Node answers itself.
+            out.push(Action.ToUpstream(frame[m.span.start..m.span.end].copy()))
+        }
+    }
+    return out
+}
+
+/// Sends the app its frames, one at a time, until told to close.
+async fn write_out(ws: http.WebSocket, out: Channel<Outgoing>) {
+    while const msg = await out.receive() {
+        match msg {
+            Frame(text) => {
+                if (await ws.send(text)).is_error() {
+                    break
+                }
+            }
+            Close(code) => {
+                const closed = await ws.copy().close(code)
+                break
+            }
+        }
+    }
+}
+
+/// Relays the child's frames to the app. When the child's connection ends, the app's is
+/// closed with 1011 so that it reconnects, as it would after losing the Node sidecar.
+async fn pump(upstream: http.WebSocket, out: Channel<Outgoing>, ids: Mutex<Routes>) {
+    while true {
+        match await upstream.receive() {
+            Ok(Some(Text(t))) => {
+                match id_routes.to_client(mut ids.lock(), t) {
+                    Ok(Some(frame)) => out.send(Outgoing.Frame(frame)),
+                    Ok(None) => {}
+                    Err(e) => eprint("[uni-gateway] an unreadable frame from the Node server: {e.message}"),
+                }
+            }
+            Ok(Some(Binary(_))) => {}
+            _ => break,
+        }
+    }
+    out.send(Outgoing.Close(1011))
+}
+
+/// Serves one app connection; `req` is the upgrade request, which the guard middleware has
+/// already authenticated.
+pub async fn serve(req: http.Request, ws: http.WebSocket, gw: shared Gateway) {
+    var app = ws.copy()
+    app.max_message = MAX_MESSAGE
+    const session = match await gw.auth.authenticate_upgrade(req.query("wsTicket"), req.header("authorization")) {
+        Ok(s) => s,
+        Err(_) => {
+            const closed = await app.close(1008)
+            return
+        }
+    }
+    // The child accepts a ticket for the same session: both servers sign with one key and
+    // read one sessions table, so Node sees this session connect and disconnect.
+    const ticket = gw.auth.ticket(session.session_id, instant.now_ms())
+    var upstream = match await http.websocket("ws://127.0.0.1:{gw.upstream.port}/ws?wsTicket={ticket}", 10000) {
+        Ok(u) => u,
+        Err(e) => {
+            eprint("[uni-gateway] cannot reach the Node server's /ws: {e.message}")
+            const closed = await app.close(1011)
+            return
+        }
+    }
+    upstream.max_message = MAX_MESSAGE
+    const out = Channel<Outgoing>.new()
+    const ids = Mutex.new(Routes {})
+    const writer = write_out(app, out)
+    const relay = pump(upstream, out, ids)
+    while true {
+        match await app.receive() {
+            Ok(Some(Text(t))) => {
+                const actions = plan(t, mut ids.lock(), session, gw.trace)
+                for a in actions {
+                    match a {
+                        ToUpstream(text) => {
+                            const sent = await upstream.send(text)
+                        }
+                        ToClient(text) => out.send(Outgoing.Frame(text.copy())),
+                    }
+                }
+            }
+            // Effect's JSON serialization uses text frames only.
+            Ok(Some(Binary(_))) => {}
+            _ => break,
+        }
+    }
+    relay.cancel()
+    const closed = await upstream.close()
+    out.close()
+    await writer
+}
+
+fn session_with(scopes: [str]): Session {
+    var s: List<String> = []
+    for x in scopes {
+        s.push(x.copy())
+    }
+    return Session { session_id: "s", subject: "desktop-bootstrap", method: "bearer-access-token", scopes: s }
+}
+
+fn texts(actions: [Action]): List<String> {
+    var out: List<String> = []
+    for a in actions {
+        match a {
+            ToUpstream(t) => out.push("up {t}"),
+            ToClient(t) => out.push("app {t}"),
+        }
+    }
+    return out
+}
+
+test "a native request is answered and a forwarded one gets the child's id" {
+    var ids = Routes {}
+    const s = session_with(["orchestration:read"])
+    const native_req = "\{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"server.probe\",\"payload\":\{\},\"headers\":[]\}"
+    assert texts(plan(native_req, mut ids, s, false)) == ["app \{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\}\}\}"]
+    const fwd = "\{\"_tag\":\"Request\",\"id\":\"2\",\"tag\":\"server.getConfig\",\"payload\":\{\},\"headers\":[]\}"
+    assert texts(plan(fwd, mut ids, s, false)) == ["up \{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"server.getConfig\",\"payload\":\{\},\"headers\":[]\}"]
+    assert ids.upstream_of("2") == Some("1".copy())
+}
+
+test "acks and interrupts follow their request upstream" {
+    var ids = Routes {}
+    const s = session_with(["orchestration:read"])
+    const sub = "\{\"_tag\":\"Request\",\"id\":\"9\",\"tag\":\"orchestration.subscribeShell\",\"payload\":\{\},\"headers\":[]\}"
+    const planned = plan(sub, mut ids, s, false)
+    assert texts(plan("\{\"_tag\":\"Ack\",\"requestId\":\"9\"\}", mut ids, s, false)) == ["up \{\"_tag\":\"Ack\",\"requestId\":\"1\"\}"]
+    assert texts(plan("\{\"_tag\":\"Interrupt\",\"requestId\":\"9\"\}", mut ids, s, false)) == ["up \{\"_tag\":\"Interrupt\",\"requestId\":\"1\"\}"]
+    // A native request has no upstream id: its ack goes nowhere.
+    assert plan("\{\"_tag\":\"Ack\",\"requestId\":\"55\"\}", mut ids, s, false).len == 0
+}
+
+test "ping, eof and bad frames" {
+    var ids = Routes {}
+    const s = session_with([])
+    assert texts(plan("\{\"_tag\":\"Ping\"\}", mut ids, s, false)) == ["app \{\"_tag\":\"Pong\"\}"]
+    assert texts(plan("\{\"_tag\":\"Eof\"\}", mut ids, s, false)) == ["up \{\"_tag\":\"Eof\"\}"]
+    const bad = texts(plan("\{nope", mut ids, s, false))
+    assert bad.len == 1 && bad[0].starts_with("app \{\"_tag\":\"Defect\"")
+    const no_id = texts(plan("\{\"_tag\":\"Request\",\"id\":5,\"tag\":\"x\"\}", mut ids, s, false))
+    assert no_id == ["app \{\"_tag\":\"Defect\",\"defect\":\"Invalid request id: 5\"\}"]
+}

@@ -1,0 +1,327 @@
+//! Effect-RPC envelopes, as the Vitre app and the Node server send them over `/ws`: one JSON
+//! object per text frame (Effect's `RpcSerialization.json`, which also accepts an array of
+//! them). Client to server: `Request`, `Ack`, `Interrupt`, `Ping`, `Eof`. Server to client:
+//! `Chunk`, `Exit`, `Defect`, `Pong`, `ClientProtocolError`. The Rust mirror is
+//! `crates/vitre-rpc/src/envelope.rs`.
+//!
+//! Frames that go through the gateway to the Node server are not decoded and encoded again:
+//! JSON numbers would come back in another form, and a payload can be megabytes. Instead a
+//! small scanner finds the top-level fields of each message, and only the request id is
+//! rewritten in place, leaving every other byte as it was.
+import json
+
+/// A value's place in a frame's text, as byte offsets `start..end`.
+pub struct Span {
+    pub start: i64
+    pub end: i64
+}
+
+/// A top-level field of a message: its key and where its value is.
+pub struct Field {
+    pub key: String
+    pub value: Span
+}
+
+/// One message of a frame: the frame's text is kept by the caller, and `fields` point into it.
+pub struct Message {
+    pub span: Span
+    pub fields: List<Field>
+
+    /// Where the value of the top-level field `key` is.
+    pub fn span_of(self, key: str): Span? {
+        for f in self.fields {
+            if f.key == key {
+                return Some(f.value)
+            }
+        }
+        return None
+    }
+
+    /// The text of a top-level string field, decoded.
+    pub fn text(self, frame: str, key: str): String? {
+        const s = self.span_of(key)?
+        if frame[s.start] != '"' {
+            return None
+        }
+        return json.parse(frame[s.start..s.end]).ok()?.as_text()
+    }
+
+    /// The raw JSON text of a top-level field.
+    pub fn raw(self, frame: str, key: str): str {
+        if const s = self.span_of(key) {
+            return frame[s.start..s.end]
+        }
+        return ""
+    }
+
+    /// The message's `_tag`, or "" when it has none.
+    pub fn tag(self, frame: str): String {
+        return self.text(frame, "_tag") ?? "".copy()
+    }
+
+    /// The message's text with the value of the top-level field `key` replaced by `value`,
+    /// which is JSON text. The message as it was when it has no such field.
+    pub fn with_field(self, frame: str, key: str, value: str): String {
+        const whole = frame[self.span.start..self.span.end]
+        if const s = self.span_of(key) {
+            const a = s.start - self.span.start
+            const b = s.end - self.span.start
+            return "{whole[0..a]}{value}{whole[b..whole.len]}"
+        }
+        return whole.copy()
+    }
+}
+
+fn is_space(c: u8): bool {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+fn skip_space(t: str, from: i64): i64 {
+    var i = from
+    while i < t.len && is_space(t[i]) {
+        i += 1
+    }
+    return i
+}
+
+/// The end of the string that opens at `from`, just past its closing quote.
+fn string_end(t: str, from: i64): i64? {
+    var i = from + 1
+    while i < t.len {
+        if t[i] == '\\' {
+            i += 2
+        } else if t[i] == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    return None
+}
+
+/// The end of the JSON value that starts at `from`. Objects and arrays are skipped by
+/// counting brackets outside strings; the parser that reads the payload later checks the rest.
+fn value_end(t: str, from: i64): i64? {
+    if from >= t.len {
+        return None
+    }
+    const c = t[from]
+    if c == '"' {
+        return string_end(t, from)
+    }
+    if c == '{' || c == '[' {
+        var depth = 0
+        var i = from
+        while i < t.len {
+            const b = t[i]
+            if b == '"' {
+                i = string_end(t, i)?
+                continue
+            }
+            if b == '{' || b == '[' {
+                depth += 1
+            } else if b == '}' || b == ']' {
+                depth -= 1
+                if depth == 0 {
+                    return i + 1
+                }
+            }
+            i += 1
+        }
+        return None
+    }
+    var i = from
+    while i < t.len && t[i] != ',' && t[i] != '}' && t[i] != ']' && !is_space(t[i]) {
+        i += 1
+    }
+    return if i > from { Some(i) } else { None }
+}
+
+/// The top-level fields of the object in `t[span]`.
+fn object_fields(t: str, span: Span): Result<List<Field>> {
+    var out: List<Field> = []
+    var i = skip_space(t, span.start)
+    if i >= span.end || t[i] != '{' {
+        return error("an RPC message is not a JSON object")
+    }
+    i = skip_space(t, i + 1)
+    if i < span.end && t[i] == '}' {
+        return out
+    }
+    while i < span.end {
+        if t[i] != '"' {
+            return error("expected a field name at byte {i}")
+        }
+        const key_end = string_end(t, i) ?? return error("an unterminated field name at byte {i}")
+        const key = t[i + 1..key_end - 1].copy()
+        i = skip_space(t, key_end)
+        if i >= span.end || t[i] != ':' {
+            return error("expected `:` at byte {i}")
+        }
+        i = skip_space(t, i + 1)
+        const end = value_end(t, i) ?? return error("a truncated value at byte {i}")
+        out.push(Field { key: key, value: Span { start: i, end: end } })
+        i = skip_space(t, end)
+        if i < span.end && t[i] == ',' {
+            i = skip_space(t, i + 1)
+        } else if i < span.end && t[i] == '}' {
+            return out
+        } else {
+            return error("expected `,` or `\}` at byte {i}")
+        }
+    }
+    return error("an unterminated RPC message")
+}
+
+/// The messages of one frame: one object, or an array of them.
+pub fn messages(frame: str): Result<List<Message>> {
+    var out: List<Message> = []
+    const start = skip_space(frame, 0)
+    if start >= frame.len {
+        return error("an empty RPC frame")
+    }
+    if frame[start] == '[' {
+        var i = skip_space(frame, start + 1)
+        if i < frame.len && frame[i] == ']' {
+            return out
+        }
+        while i < frame.len {
+            const end = value_end(frame, i) ?? return error("a truncated RPC message at byte {i}")
+            const span = Span { start: i, end: end }
+            out.push(Message { span: span, fields: object_fields(frame, span)? })
+            i = skip_space(frame, end)
+            if i < frame.len && frame[i] == ',' {
+                i = skip_space(frame, i + 1)
+            } else if i < frame.len && frame[i] == ']' {
+                return out
+            } else {
+                return error("expected `,` or `]` at byte {i}")
+            }
+        }
+        return error("an unterminated RPC batch")
+    }
+    const end = value_end(frame, start) ?? return error("a truncated RPC message")
+    const span = Span { start: start, end: end }
+    out.push(Message { span: span, fields: object_fields(frame, span)? })
+    return out
+}
+
+/// `text` as a JSON string.
+pub fn quote(text: str): String {
+    return json.text(text).to_json()
+}
+
+/// A successful `Exit` for a request.
+pub fn exit_success(request_id: str, own value: json.Value): String {
+    var exit = json.object()
+    exit.set("_tag", json.text("Success"))
+    exit.set("value", value)
+    var m = json.object()
+    m.set("_tag", json.text("Exit"))
+    m.set("requestId", json.text(request_id))
+    m.set("exit", exit)
+    return m.to_json()
+}
+
+/// An `Exit` that fails with a typed error, the contract's `errors` union.
+pub fn exit_failure(request_id: str, own error_value: json.Value): String {
+    var reason = json.object()
+    reason.set("_tag", json.text("Fail"))
+    reason.set("error", error_value)
+    var cause = json.array()
+    cause.push(reason)
+    var exit = json.object()
+    exit.set("_tag", json.text("Failure"))
+    exit.set("cause", cause)
+    var m = json.object()
+    m.set("_tag", json.text("Exit"))
+    m.set("requestId", json.text(request_id))
+    m.set("exit", exit)
+    return m.to_json()
+}
+
+/// An `Exit` that fails with a defect, as Effect's server sends for a payload it cannot decode.
+pub fn exit_defect(request_id: str, message: str): String {
+    var reason = json.object()
+    reason.set("_tag", json.text("Die"))
+    reason.set("defect", json.text(message))
+    var cause = json.array()
+    cause.push(reason)
+    var exit = json.object()
+    exit.set("_tag", json.text("Failure"))
+    exit.set("cause", cause)
+    var m = json.object()
+    m.set("_tag", json.text("Exit"))
+    m.set("requestId", json.text(request_id))
+    m.set("exit", exit)
+    return m.to_json()
+}
+
+/// A connection-level `Defect`, as Effect's server sends for a frame it cannot parse.
+pub fn defect(name: str, message: str): String {
+    var d = json.object()
+    d.set("name", json.text(name))
+    d.set("message", json.text(message))
+    var m = json.object()
+    m.set("_tag", json.text("Defect"))
+    m.set("defect", d)
+    return m.to_json()
+}
+
+/// A connection-level `Defect` whose defect is a message, as Effect's server sends for a
+/// request it cannot route (`Invalid request id: ...`).
+pub fn defect_text(message: str): String {
+    var m = json.object()
+    m.set("_tag", json.text("Defect"))
+    m.set("defect", json.text(message))
+    return m.to_json()
+}
+
+const PONG: str = "\{\"_tag\":\"Pong\"\}"
+
+/// `Pong`, the answer to `Ping`.
+pub fn pong(): String {
+    return PONG.copy()
+}
+
+test "the fields of a message are found at the top level only" {
+    const frame = "\{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[\{\"requestId\":\"nested\",\"s\":\"a \\\"\}\\\" b\"\}]\}"
+    const ms = messages(frame)?
+    assert ms.len == 1
+    const m = ms[0]
+    assert m.tag(frame) == "Chunk"
+    assert m.text(frame, "requestId") == Some("7".copy())
+    assert m.raw(frame, "values").starts_with("[\{\"requestId\":\"nested\"")
+    assert m.raw(frame, "values").ends_with("\}]")
+    assert m.span_of("missing") == None
+}
+
+test "a request id is rewritten and nothing else changes" {
+    const frame = "\{\"_tag\":\"Exit\", \"requestId\" : \"12\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\"n\":1.50,\"big\":12345678901234567890\}\}\}"
+    const ms = messages(frame)?
+    const out = ms[0].with_field(frame, "requestId", quote("3"))
+    assert out == "\{\"_tag\":\"Exit\", \"requestId\" : \"3\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\"n\":1.50,\"big\":12345678901234567890\}\}\}"
+}
+
+test "a batch holds several messages" {
+    const frame = " [\{\"_tag\":\"Ping\"\}, \{\"_tag\":\"Ack\",\"requestId\":\"4\"\}] "
+    const ms = messages(frame)?
+    assert ms.len == 2
+    assert ms[0].tag(frame) == "Ping"
+    assert ms[1].text(frame, "requestId") == Some("4".copy())
+}
+
+test "frames that are not RPC messages are refused" {
+    assert messages("").is_error()
+    assert messages("\{\"_tag\":").is_error()
+    assert messages("42").is_error()
+    assert messages("\{\"a\":1 \"b\":2\}").is_error()
+}
+
+test "responses are encoded as Effect encodes them" {
+    assert exit_success("5", json.object()) == "\{\"_tag\":\"Exit\",\"requestId\":\"5\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\}\}\}"
+    var err = json.object()
+    err.set("_tag", json.text("E"))
+    assert exit_failure("6", err) == "\{\"_tag\":\"Exit\",\"requestId\":\"6\",\"exit\":\{\"_tag\":\"Failure\",\"cause\":[\{\"_tag\":\"Fail\",\"error\":\{\"_tag\":\"E\"\}\}]\}\}"
+    assert defect("SyntaxError", "bad") == "\{\"_tag\":\"Defect\",\"defect\":\{\"name\":\"SyntaxError\",\"message\":\"bad\"\}\}"
+}
