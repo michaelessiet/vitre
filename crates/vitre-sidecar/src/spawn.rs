@@ -1,9 +1,10 @@
 //! Spawning one sidecar process: port selection, bootstrap-envelope delivery
 //! over stdin (the server's `--bootstrap-fd 0` path), and readiness polling.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,6 +28,16 @@ const T3CODE_ENV_NAMES: [&str; 10] = [
     "T3CODE_TAILSCALE_SERVE",
     "T3CODE_TAILSCALE_SERVE_PORT",
 ];
+
+/// Runs a native sidecar binary instead of Node: `<binary> --bootstrap-fd 0`, with no entry
+/// argument. It speaks the same protocol (stdin envelope, readiness line, SIGTERM), as the
+/// Uni gateway in `apps/server-uni` does. Unset or empty, Node runs `server_entry` as before.
+pub const SIDECAR_BINARY_ENV: &str = "VITRE_SIDECAR_BINARY";
+
+/// What a native sidecar is told about the Node server, for a gateway that still runs it as a
+/// child on a private port.
+pub const GATEWAY_NODE_ENV: &str = "VITRE_GATEWAY_NODE";
+pub const GATEWAY_SERVER_ENTRY_ENV: &str = "VITRE_GATEWAY_SERVER_ENTRY";
 
 pub struct SidecarConfig {
     pub node_binary: String,
@@ -67,19 +78,72 @@ pub(crate) fn pick_port(fixed: Option<u16>) -> Option<u16> {
     (DEFAULT_BACKEND_PORT..u16::MAX).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
 }
 
+/// The program, arguments and extra environment that start the sidecar.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LaunchCommand {
+    pub(crate) program: OsString,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) env: Vec<(&'static str, OsString)>,
+}
+
+/// Node with `server_entry` by default; the native binary when one is given. The child runs
+/// with its cwd set to $HOME, so relative paths are resolved against OUR cwd here, and must
+/// exist.
+pub(crate) fn launch_command(
+    config: &SidecarConfig,
+    native_binary: Option<&OsStr>,
+) -> std::io::Result<LaunchCommand> {
+    let bootstrap_args = [OsString::from("--bootstrap-fd"), OsString::from("0")];
+    match native_binary.filter(|binary| !binary.is_empty()) {
+        Some(binary) => {
+            let program = Path::new(binary).canonicalize()?;
+            let mut env = vec![(GATEWAY_NODE_ENV, OsString::from(&config.node_binary))];
+            // Optional: a gateway that answers everything itself needs no Node server.
+            if let Ok(entry) = config.server_entry.canonicalize() {
+                env.push((GATEWAY_SERVER_ENTRY_ENV, entry.into_os_string()));
+            }
+            Ok(LaunchCommand {
+                program: program.into_os_string(),
+                args: bootstrap_args.to_vec(),
+                env,
+            })
+        }
+        None => {
+            let server_entry = config.server_entry.canonicalize()?;
+            let mut args = vec![server_entry.into_os_string()];
+            args.extend(bootstrap_args);
+            Ok(LaunchCommand {
+                program: OsString::from(&config.node_binary),
+                args,
+                env: Vec::new(),
+            })
+        }
+    }
+}
+
 pub(crate) fn spawn_backend(
     config: &SidecarConfig,
     port: u16,
     bootstrap_token: &str,
 ) -> std::io::Result<(Child, Receiver<()>)> {
+    let native_binary = std::env::var_os(SIDECAR_BINARY_ENV);
+    spawn_backend_with(config, port, bootstrap_token, native_binary.as_deref())
+}
+
+pub(crate) fn spawn_backend_with(
+    config: &SidecarConfig,
+    port: u16,
+    bootstrap_token: &str,
+    native_binary: Option<&OsStr>,
+) -> std::io::Result<(Child, Receiver<()>)> {
     std::fs::create_dir_all(&config.t3_home)?;
 
-    // The child runs with its cwd set to $HOME (below), so a relative entry
-    // path must be resolved against OUR cwd before the spawn.
-    let server_entry = config.server_entry.canonicalize()?;
-
-    let mut command = Command::new(&config.node_binary);
-    command.arg(&server_entry).arg("--bootstrap-fd").arg("0");
+    let launch = launch_command(config, native_binary)?;
+    let mut command = Command::new(&launch.program);
+    command.args(&launch.args);
+    for (name, value) in &launch.env {
+        command.env(name, value);
+    }
     for name in T3CODE_ENV_NAMES {
         command.env_remove(name);
     }
@@ -179,6 +243,122 @@ pub(crate) fn wait_until_ready_or_shutdown(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn config(home: &Path, entry: PathBuf) -> SidecarConfig {
+        SidecarConfig {
+            node_binary: "node".into(),
+            server_entry: entry,
+            t3_home: home.to_path_buf(),
+            fixed_port: None,
+        }
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vitre-launch-{}", random_hex_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn node_runs_the_entry_by_default() {
+        let dir = scratch();
+        let entry = dir.join("bin.mjs");
+        std::fs::write(&entry, "").unwrap();
+        let launch = launch_command(&config(&dir, entry.clone()), None).unwrap();
+        assert_eq!(launch.program, OsString::from("node"));
+        assert_eq!(
+            launch.args,
+            vec![
+                entry.canonicalize().unwrap().into_os_string(),
+                "--bootstrap-fd".into(),
+                "0".into()
+            ]
+        );
+        assert!(launch.env.is_empty());
+        // An empty override is no override.
+        assert_eq!(
+            launch_command(&config(&dir, entry.clone()), Some(OsStr::new(""))).unwrap(),
+            launch
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_native_binary_takes_no_entry_and_learns_where_node_is() {
+        let dir = scratch();
+        let entry = dir.join("bin.mjs");
+        std::fs::write(&entry, "").unwrap();
+        let binary = dir.join("vitre-server");
+        std::fs::write(&binary, "").unwrap();
+        let launch =
+            launch_command(&config(&dir, entry.clone()), Some(binary.as_os_str())).unwrap();
+        assert_eq!(
+            launch.program,
+            binary.canonicalize().unwrap().into_os_string()
+        );
+        assert_eq!(
+            launch.args,
+            vec![OsString::from("--bootstrap-fd"), "0".into()]
+        );
+        assert_eq!(
+            launch.env,
+            vec![
+                (GATEWAY_NODE_ENV, OsString::from("node")),
+                (
+                    GATEWAY_SERVER_ENTRY_ENV,
+                    entry.canonicalize().unwrap().into_os_string()
+                ),
+            ]
+        );
+        // The Node entry is optional for a native binary, which must exist itself.
+        let without_entry = launch_command(
+            &config(&dir, dir.join("missing.mjs")),
+            Some(binary.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(without_entry.env.len(), 1);
+        assert!(
+            launch_command(&config(&dir, entry), Some(dir.join("missing").as_os_str())).is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_binary_is_spawned_with_the_envelope_and_signals_readiness() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch();
+        let seen = dir.join("seen");
+        let binary = dir.join("native-sidecar");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nread envelope\nprintf '%s|%s|%s\\n' \"$*\" \"$VITRE_GATEWAY_NODE\" \"$envelope\" > '{}'\necho VITRE_BACKEND_READY_V1\nexec sleep 30\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = config(&dir, dir.join("missing.mjs"));
+        let (mut child, ready) =
+            spawn_backend_with(&config, 4999, "tok", Some(binary.as_os_str())).unwrap();
+        let became_ready = ready.recv_timeout(Duration::from_secs(5)).is_ok();
+        terminate(&mut child);
+        assert!(became_ready, "the native sidecar never signalled readiness");
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        let mut parts = seen.trim_end().splitn(3, '|');
+        assert_eq!(parts.next(), Some("--bootstrap-fd 0"));
+        assert_eq!(parts.next(), Some("node"));
+        let envelope: serde_json::Value = serde_json::from_str(parts.next().unwrap()).unwrap();
+        assert_eq!(envelope["port"], 4999);
+        assert_eq!(envelope["desktopBootstrapToken"], "tok");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
