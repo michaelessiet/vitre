@@ -1,0 +1,11 @@
+# The Vitre server, rewritten in Uni a slice at a time. See README.md and
+# docs/uni-sidecar.md at the repository root.
+[package]
+name = "vitre_server"
+version = "0.1.0"
+edition = "2026"
+uni = ">=0.1"
+
+[features]
+# `signal` is experimental in Uni's standard library.
+experimental = true

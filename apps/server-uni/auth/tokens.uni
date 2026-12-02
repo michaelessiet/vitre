@@ -1,0 +1,267 @@
+//! Session and WebSocket tokens, signed exactly as `apps/server/src/auth/SessionStore.ts`
+//! signs them, so that a token either server issues is valid on the other when they share the
+//! signing secret and `state.sqlite`.
+//!
+//! A token is `base64url(claims JSON) "." base64url(HMAC-SHA256(secret, first part))`.
+//! Session claims are `{v, kind: "session", sid, sub, scopes, method, jkt?, iat, exp}` and
+//! WebSocket claims `{v, kind: "websocket", sid, iat, exp}`, with times in milliseconds.
+import crypto
+import encoding
+import json
+
+/// `DEFAULT_SESSION_TTL`: 30 days.
+pub const SESSION_TTL_MS: i64 = 2592000000
+/// `DEFAULT_WEBSOCKET_TOKEN_TTL`: 5 minutes.
+pub const WEBSOCKET_TTL_MS: i64 = 300000
+
+/// `AuthEnvironmentScope` in `packages/contracts/src/auth.ts`, in its order.
+pub const ALL_SCOPES: [str; 8] = ["orchestration:read", "orchestration:operate", "terminal:operate", "review:write", "access:read", "access:write", "relay:read", "relay:write"]
+/// `AuthAdministrativeScopes`: what the desktop bootstrap grant carries.
+pub const ADMINISTRATIVE_SCOPES: [str; 8] = ["orchestration:read", "orchestration:operate", "terminal:operate", "review:write", "relay:read", "access:read", "access:write", "relay:write"]
+pub const SESSION_METHODS: [str; 3] = ["browser-session-cookie", "bearer-access-token", "dpop-access-token"]
+
+pub struct SessionClaims {
+    pub sid: String
+    pub sub: String
+    pub scopes: List<String>
+    pub method: String
+    /// The thumbprint of the proof key a DPoP token is bound to.
+    pub jkt: String? = None
+    pub iat: i64
+    pub exp: i64
+}
+
+pub struct WebSocketClaims {
+    pub sid: String
+    pub iat: i64
+    pub exp: i64
+}
+
+/// The HMAC of a token's first part, as `signPayload` makes it.
+pub fn signature(payload: str, secret: [u8]): String {
+    return encoding.base64url(crypto.hmac_sha256(secret, payload.bytes().to_list()))
+}
+
+fn seal(own claims: json.Value, secret: [u8]): String {
+    const payload = encoding.base64url(claims.to_json().bytes().to_list())
+    return "{payload}.{signature(payload, secret)}"
+}
+
+/// A signed session token.
+pub fn encode_session(c: SessionClaims, secret: [u8]): String {
+    var v = json.object()
+    v.set("v", json.int(1))
+    v.set("kind", json.text("session"))
+    v.set("sid", json.text(c.sid))
+    v.set("sub", json.text(c.sub))
+    var scopes = json.array()
+    for s in c.scopes {
+        scopes.push(json.text(s))
+    }
+    v.set("scopes", scopes)
+    v.set("method", json.text(c.method))
+    if const jkt = c.jkt {
+        v.set("jkt", json.text(jkt))
+    }
+    v.set("iat", json.int(c.iat))
+    v.set("exp", json.int(c.exp))
+    return seal(v, secret)
+}
+
+/// A signed WebSocket ticket.
+pub fn encode_websocket(c: WebSocketClaims, secret: [u8]): String {
+    var v = json.object()
+    v.set("v", json.int(1))
+    v.set("kind", json.text("websocket"))
+    v.set("sid", json.text(c.sid))
+    v.set("iat", json.int(c.iat))
+    v.set("exp", json.int(c.exp))
+    return seal(v, secret)
+}
+
+/// The claims of a token whose signature is right; an error names what is wrong.
+fn open(token: str, secret: [u8]): Result<json.Value> {
+    const parts = token.split(".").to_list()
+    if parts.len < 2 || parts[0].len == 0 || parts[1].len == 0 {
+        return error("malformed token")
+    }
+    const given = encoding.base64_decode(parts[1]).ok() ?? return error("invalid token signature")
+    const want = crypto.hmac_sha256(secret, parts[0].bytes().to_list())
+    if given.len != want.len || !crypto.equal(given, want) {
+        return error("invalid token signature")
+    }
+    const raw = encoding.base64_decode(parts[0]).ok() ?? return error("invalid token payload")
+    const text = String.from_utf8(raw).ok() ?? return error("invalid token payload")
+    return json.parse(text).ok() ?? return error("invalid token payload")
+}
+
+/// A field that a schema of `Schema.Number` would take: any number, not only whole ones.
+fn number_field(v: json.Value, key: str): Result<i64> {
+    const n = v.get(key).as_number() ?? return error("invalid token payload: `{key}`")
+    if n != n || n > 9.0e15 || n < -9.0e15 {
+        return error("invalid `{key}` claim")
+    }
+    return n as i64
+}
+
+/// A trimmed, non-empty `sid`, as `AuthSessionId` decodes it.
+fn session_id(v: json.Value): Result<String> {
+    const sid = v.get("sid").as_text() ?? return error("invalid token payload: `sid`")
+    const trimmed = sid.trim()
+    if trimmed.len == 0 {
+        return error("invalid token payload: `sid`")
+    }
+    return trimmed.copy()
+}
+
+/// The claims of a session token: signed with `secret`, well formed, and not expired at
+/// `now_ms`. Whether the session still exists is for the caller to check.
+pub fn verify_session(token: str, secret: [u8], now_ms: i64): Result<SessionClaims> {
+    const v = open(token, secret)?
+    if v.get("v").as_int() != Some(1) || v.get("kind").as_text() != Some("session".copy()) {
+        return error("invalid token payload: not a session token")
+    }
+    const sub = v.get("sub").as_text() ?? return error("invalid token payload: `sub`")
+    const method = v.get("method").as_text() ?? return error("invalid token payload: `method`")
+    if !SESSION_METHODS.contains(method) {
+        return error("invalid token payload: `method`")
+    }
+    var scopes: List<String> = []
+    match v.get("scopes") {
+        Array(items) => {
+            for item in items {
+                const s = item.as_text() ?? return error("invalid token payload: `scopes`")
+                if !ALL_SCOPES.contains(s) {
+                    return error("invalid token payload: `scopes`")
+                }
+                scopes.push(s)
+            }
+        }
+        _ => return error("invalid token payload: `scopes`"),
+    }
+    var jkt: String? = None
+    if v.has("jkt") {
+        jkt = Some(v.get("jkt").as_text() ?? return error("invalid token payload: `jkt`"))
+    }
+    const claims = SessionClaims {
+        sid: session_id(v)?,
+        sub: sub,
+        scopes: scopes,
+        method: method,
+        jkt: jkt,
+        iat: number_field(v, "iat")?,
+        exp: number_field(v, "exp")?,
+    }
+    if claims.exp <= now_ms {
+        return error("session token expired")
+    }
+    return claims
+}
+
+/// The claims of a WebSocket ticket: signed, well formed and not expired.
+pub fn verify_websocket(token: str, secret: [u8], now_ms: i64): Result<WebSocketClaims> {
+    const v = open(token, secret)?
+    if v.get("v").as_int() != Some(1) || v.get("kind").as_text() != Some("websocket".copy()) {
+        return error("invalid websocket token payload")
+    }
+    const claims = WebSocketClaims { sid: session_id(v)?, iat: number_field(v, "iat")?, exp: number_field(v, "exp")? }
+    if claims.exp <= now_ms {
+        return error("websocket token expired")
+    }
+    return claims
+}
+
+/// `encodeOAuthScope`: scopes joined by spaces.
+pub fn oauth_scope(scopes: [String]): String {
+    return scopes.join(" ")
+}
+
+fn scope_token_char(c: u8): bool {
+    return c == 0x21 || (c >= 0x23 && c <= 0x5b) || (c >= 0x5d && c <= 0x7e)
+}
+
+/// `parseAllowedOAuthScope` with every environment scope allowed: the scopes of a request's
+/// `scope`, without repeats, in the order first given; `None` if any is not one of them.
+pub fn parse_scope(value: str): List<String>? {
+    if value.len == 0 {
+        return None
+    }
+    var out: List<String> = []
+    for s in value.split(" ") {
+        if s.len == 0 {
+            return None
+        }
+        for c in s.bytes() {
+            if !scope_token_char(c) {
+                return None
+            }
+        }
+        if !ALL_SCOPES.contains(s) {
+            return None
+        }
+        if !out.iter().any((o) => o == s) {
+            out.push(s.copy())
+        }
+    }
+    return out
+}
+
+/// 32 bytes 0, 1, ..., 31: the key the fixtures below were made with.
+fn fixture_secret(): List<u8> {
+    var key: List<u8> = []
+    for i in 0..32 {
+        key.push(i as u8)
+    }
+    return key
+}
+
+// Made by Node: `createHmac("sha256", key).update(payload).digest("base64url")` over
+// `Buffer.from(JSON.stringify(claims)).toString("base64url")`.
+const NODE_SESSION_TOKEN: str = "eyJ2IjoxLCJraW5kIjoic2Vzc2lvbiIsInNpZCI6IjViMGMyYThlLTNmMWQtNGMyYi05YTdlLTFmMmUzZDRjNWI2YSIsInN1YiI6ImRlc2t0b3AtYm9vdHN0cmFwIiwic2NvcGVzIjpbIm9yY2hlc3RyYXRpb246cmVhZCIsImFjY2Vzczp3cml0ZSJdLCJtZXRob2QiOiJiZWFyZXItYWNjZXNzLXRva2VuIiwiaWF0IjoxNzY0NzAyMDAwMTIzLCJleHAiOjQxMDI0NDQ4MDAwMDB9.dYcmb862ZhGwue3hMzSig93nNg8nWJCyC7kETYJaGXw"
+const NODE_WEBSOCKET_TOKEN: str = "eyJ2IjoxLCJraW5kIjoid2Vic29ja2V0Iiwic2lkIjoiNWIwYzJhOGUtM2YxZC00YzJiLTlhN2UtMWYyZTNkNGM1YjZhIiwiaWF0IjoxNzY0NzAyMDAwMTIzLCJleHAiOjQxMDI0NDQ4MDAwMDB9.Gjs8Bj4McgZcjQiZmPB_0VBNe_kjzQS_jquK6IKkbao"
+
+test "tokens made here are byte for byte the ones Node makes" {
+    const key = fixture_secret()
+    const c = SessionClaims {
+        sid: "5b0c2a8e-3f1d-4c2b-9a7e-1f2e3d4c5b6a",
+        sub: "desktop-bootstrap",
+        scopes: ["orchestration:read", "access:write"],
+        method: "bearer-access-token",
+        iat: 1764702000123,
+        exp: 4102444800000,
+    }
+    assert encode_session(c, key) == NODE_SESSION_TOKEN
+    const w = WebSocketClaims { sid: "5b0c2a8e-3f1d-4c2b-9a7e-1f2e3d4c5b6a", iat: 1764702000123, exp: 4102444800000 }
+    assert encode_websocket(w, key) == NODE_WEBSOCKET_TOKEN
+}
+
+test "tokens Node made verify here" {
+    const key = fixture_secret()
+    const s = verify_session(NODE_SESSION_TOKEN, key, 1764702000124)?
+    assert s.sid == "5b0c2a8e-3f1d-4c2b-9a7e-1f2e3d4c5b6a"
+    assert s.scopes == ["orchestration:read", "access:write"]
+    assert s.jkt == None
+    const w = verify_websocket(NODE_WEBSOCKET_TOKEN, key, 1764702000124)?
+    assert w.exp == 4102444800000
+}
+
+test "a bad signature, the wrong kind, a wrong key or expiry is refused" {
+    const key = fixture_secret()
+    assert verify_session(NODE_WEBSOCKET_TOKEN, key, 0).is_error()
+    assert verify_websocket(NODE_SESSION_TOKEN, key, 0).is_error()
+    assert verify_session(NODE_SESSION_TOKEN, [1, 2, 3], 0).is_error()
+    assert verify_session(NODE_SESSION_TOKEN, key, 4102444800000).is_error()
+    assert verify_session("nodot", key, 0).is_error()
+    assert verify_session("{NODE_SESSION_TOKEN}x", key, 0).is_error()
+    const tampered = NODE_SESSION_TOKEN.replace("eyJ2", "eyJ3")
+    assert verify_session(tampered, key, 0).is_error()
+}
+
+test "scopes are parsed as parseAllowedOAuthScope parses them" {
+    const want: List<String> = ["orchestration:read", "access:read"]
+    assert parse_scope("orchestration:read access:read orchestration:read") == Some(want)
+    assert parse_scope("") == None
+    assert parse_scope("orchestration:read  access:read") == None
+    assert parse_scope("admin") == None
+    assert oauth_scope(["a:b", "c:d"]) == "a:b c:d"
+}

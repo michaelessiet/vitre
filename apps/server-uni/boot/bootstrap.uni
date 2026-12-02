@@ -1,0 +1,193 @@
+//! Startup: the bootstrap envelope the desktop app writes on standard input
+//! (`--bootstrap-fd 0`), and the folders under the Vitre home that the Node server derives
+//! from it (`apps/server/src/cli/config.ts`, `config.ts`). Both servers share these folders:
+//! the gateway makes them before it starts the Node child, exactly as Node would.
+import fs
+import json
+import path
+
+/// `DesktopBackendBootstrap` in `packages/contracts/src/desktopBootstrap.ts`.
+pub struct Bootstrap {
+    pub mode: String
+    pub no_browser: bool
+    pub port: i64
+    /// Left out when the desktop app runs the server in WSL.
+    pub t3_home: String?
+    pub host: String
+    pub desktop_bootstrap_token: String
+    pub tailscale_serve_enabled: bool
+    pub tailscale_serve_port: i64
+    pub otlp_traces_url: String?
+    pub otlp_metrics_url: String?
+}
+
+fn required_text(v: json.Value, key: str): Result<String> {
+    return v.get(key).as_text() ?? return error("the bootstrap envelope has no text field `{key}`")
+}
+
+fn required_bool(v: json.Value, key: str): Result<bool> {
+    return v.get(key).as_bool() ?? return error("the bootstrap envelope has no true or false field `{key}`")
+}
+
+fn required_port(v: json.Value, key: str): Result<i64> {
+    const n = v.get(key).as_int() ?? return error("the bootstrap envelope has no whole-number field `{key}`")
+    if n < 1 || n > 65535 {
+        return error("the bootstrap envelope's `{key}` is not a port: {n}")
+    }
+    return n
+}
+
+/// Reads the one line of JSON the desktop app sends.
+pub fn parse(line: str): Result<Bootstrap> {
+    const v = json.parse(line)?
+    const mode = required_text(v, "mode")?
+    if mode != "desktop" {
+        return error("the bootstrap envelope's mode is \"{mode}\", not \"desktop\"")
+    }
+    return Bootstrap {
+        mode: mode,
+        no_browser: required_bool(v, "noBrowser")?,
+        port: required_port(v, "port")?,
+        t3_home: v.get("t3Home").as_text(),
+        host: required_text(v, "host")?,
+        desktop_bootstrap_token: required_text(v, "desktopBootstrapToken")?,
+        tailscale_serve_enabled: required_bool(v, "tailscaleServeEnabled")?,
+        tailscale_serve_port: required_port(v, "tailscaleServePort")?,
+        otlp_traces_url: v.get("otlpTracesUrl").as_text(),
+        otlp_metrics_url: v.get("otlpMetricsUrl").as_text(),
+    }
+}
+
+/// The envelope for the Node child: the same as the app's, but with the child's own port and
+/// token, and the home the gateway resolved.
+pub fn child_envelope(b: Bootstrap, port: i64, base_dir: str, token: str): String {
+    var v = json.object()
+    v.set("mode", json.text("desktop"))
+    v.set("noBrowser", json.boolean(true))
+    v.set("port", json.int(port))
+    v.set("t3Home", json.text(base_dir))
+    v.set("host", json.text("127.0.0.1"))
+    v.set("desktopBootstrapToken", json.text(token))
+    v.set("tailscaleServeEnabled", json.boolean(false))
+    v.set("tailscaleServePort", json.int(b.tailscale_serve_port))
+    if const url = b.otlp_traces_url {
+        v.set("otlpTracesUrl", json.text(url))
+    }
+    if const url = b.otlp_metrics_url {
+        v.set("otlpMetricsUrl", json.text(url))
+    }
+    return v.to_json()
+}
+
+/// `expandHomePath` in `apps/server/src/os-jank.ts`.
+fn expand_home(raw: str, home: str): String {
+    if raw == "~" {
+        return home.copy()
+    }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        return path.join(home, raw[2..raw.len])
+    }
+    return raw.copy()
+}
+
+/// `resolveBaseDir`: `T3CODE_HOME` wins over the envelope's `t3Home`, and with neither the
+/// home is `~/.t3`. A relative path is taken from the current folder.
+pub fn resolve_base_dir(explicit: String?, from_envelope: String?, home: str, cwd: str): String {
+    var raw = String.new()
+    if const e = explicit {
+        if e.trim().len > 0 {
+            raw = e.trim().copy()
+        }
+    }
+    if raw.len == 0 {
+        if const b = from_envelope {
+            raw = b.trim().copy()
+        }
+    }
+    if raw.len == 0 {
+        return path.join(home, ".t3")
+    }
+    const expanded = expand_home(raw, home)
+    if expanded.starts_with("/") {
+        return path.normalize(expanded)
+    }
+    return path.normalize(path.join(cwd, expanded))
+}
+
+/// `ServerDerivedPaths` in `apps/server/src/config.ts`, the part this gateway uses. A dev
+/// server (`VITE_DEV_SERVER_URL`) keeps its state under `dev` instead; the desktop app never
+/// starts one, so the gateway always uses `userdata`.
+pub struct Paths {
+    pub base_dir: String
+    pub state_dir: String
+    pub db_path: String
+    pub secrets_dir: String
+    pub environment_id_path: String
+    pub logs_dir: String
+    pub attachments_dir: String
+    pub worktrees_dir: String
+    pub provider_status_cache_dir: String
+}
+
+pub fn derive(base_dir: str): Paths {
+    const state = path.join(base_dir, "userdata")
+    return Paths {
+        base_dir: base_dir.copy(),
+        state_dir: state.copy(),
+        db_path: path.join(state, "state.sqlite"),
+        secrets_dir: path.join(state, "secrets"),
+        environment_id_path: path.join(state, "environment-id"),
+        logs_dir: path.join(state, "logs"),
+        attachments_dir: path.join(state, "attachments"),
+        worktrees_dir: path.join(base_dir, "worktrees"),
+        provider_status_cache_dir: path.join(base_dir, "caches"),
+    }
+}
+
+/// `ensureServerDirectories`: the folders Node makes before anything else.
+@blocking
+pub fn ensure_dirs(p: Paths): Result<void> {
+    fs.create_dir(p.state_dir)?
+    fs.create_dir(p.logs_dir)?
+    fs.create_dir(path.join(p.logs_dir, "provider"))?
+    fs.create_dir(path.join(p.logs_dir, "terminals"))?
+    fs.create_dir(p.attachments_dir)?
+    fs.create_dir(p.worktrees_dir)?
+    fs.create_dir(p.provider_status_cache_dir)?
+}
+
+test "the envelope the desktop app sends is read" {
+    const b = parse("\{\"mode\":\"desktop\",\"noBrowser\":true,\"port\":3773,\"t3Home\":\"/h/.vitre\",\"host\":\"127.0.0.1\",\"desktopBootstrapToken\":\"ab12\",\"tailscaleServeEnabled\":false,\"tailscaleServePort\":443\}")?
+    assert b.port == 3773
+    assert b.t3_home == Some("/h/.vitre".copy())
+    assert b.desktop_bootstrap_token == "ab12"
+    assert b.tailscale_serve_port == 443
+    assert b.otlp_traces_url == None
+}
+
+test "a bad envelope is refused" {
+    assert parse("\{\"mode\":\"web\"\}").is_error()
+    assert parse("\{\"mode\":\"desktop\",\"noBrowser\":true,\"port\":0,\"host\":\"h\",\"desktopBootstrapToken\":\"t\",\"tailscaleServeEnabled\":false,\"tailscaleServePort\":443\}").is_error()
+    assert parse("not json").is_error()
+}
+
+test "the child's envelope has its own port and token" {
+    const b = parse("\{\"mode\":\"desktop\",\"noBrowser\":true,\"port\":3773,\"host\":\"127.0.0.1\",\"desktopBootstrapToken\":\"app\",\"tailscaleServeEnabled\":false,\"tailscaleServePort\":443\}")?
+    assert child_envelope(b, 40001, "/h/.t3", "inner") == "\{\"mode\":\"desktop\",\"noBrowser\":true,\"port\":40001,\"t3Home\":\"/h/.t3\",\"host\":\"127.0.0.1\",\"desktopBootstrapToken\":\"inner\",\"tailscaleServeEnabled\":false,\"tailscaleServePort\":443\}"
+}
+
+test "the home folder is resolved as Node resolves it" {
+    assert resolve_base_dir(None, None, "/u", "/w") == "/u/.t3"
+    assert resolve_base_dir(None, Some("~/.vitre".copy()), "/u", "/w") == "/u/.vitre"
+    assert resolve_base_dir(Some("  ".copy()), Some("data".copy()), "/u", "/w") == "/w/data"
+    assert resolve_base_dir(Some("/env/home/".copy()), Some("/ignored".copy()), "/u", "/w") == "/env/home"
+    assert resolve_base_dir(None, Some("~".copy()), "/u", "/w") == "/u"
+}
+
+test "the derived paths match the Node server's" {
+    const p = derive("/u/.t3")
+    assert p.db_path == "/u/.t3/userdata/state.sqlite"
+    assert p.secrets_dir == "/u/.t3/userdata/secrets"
+    assert p.environment_id_path == "/u/.t3/userdata/environment-id"
+    assert p.worktrees_dir == "/u/.t3/worktrees"
+}

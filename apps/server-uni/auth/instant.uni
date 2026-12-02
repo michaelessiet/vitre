@@ -1,0 +1,39 @@
+//! Moments as the Node server writes them: milliseconds since 1970 in tokens, and
+//! `Date.prototype.toISOString` text (`2026-12-02T19:00:00.000Z`, always with milliseconds) in
+//! JSON and in SQLite, where sessions are compared as text, so the form must match exactly.
+import date
+
+fn pad(n: i64, width: i64): String {
+    var s = "{n}"
+    while s.len < width {
+        s = "0{s}"
+    }
+    return s
+}
+
+/// `new Date(ms).toISOString()`.
+pub fn iso(unix_ms: i64): String {
+    const d = date.from_unix_ms(unix_ms)
+    return "{pad(d.year, 4)}-{pad(d.month, 2)}-{pad(d.day, 2)}T{pad(d.hour, 2)}:{pad(d.minute, 2)}:{pad(d.second, 2)}.{pad(d.ms, 3)}Z"
+}
+
+/// Milliseconds since 1970 for ISO text, as Effect's `DateTimeUtcFromString` reads it.
+pub fn parse_iso(text: str): Result<i64> {
+    return date.parse(text)?.unix_ms()
+}
+
+/// Now, in milliseconds since 1970.
+pub fn now_ms(): i64 {
+    return date.unix_ms()
+}
+
+test "moments are written as toISOString writes them" {
+    assert iso(0) == "1970-01-01T00:00:00.000Z"
+    assert iso(1764702000123) == "2025-12-02T19:00:00.123Z"
+    assert iso(1764702000000) == "2025-12-02T19:00:00.000Z"
+}
+
+test "ISO text reads back" {
+    assert parse_iso("2025-12-02T19:00:00.123Z")? == 1764702000123
+    assert parse_iso(iso(1700000000007))? == 1700000000007
+}

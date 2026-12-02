@@ -1,0 +1,310 @@
+//! Authentication as `apps/server/src/auth/EnvironmentAuth.ts` does it, for the credentials
+//! the desktop app uses: the desktop bootstrap token, bearer session tokens and WebSocket
+//! tickets. Anything else (pairing links, DPoP proofs, browser cookies) the gateway leaves to
+//! the Node server by forwarding the request (see `web/routes.uni`).
+import auth.client.{ClientMetadata, DEVICE_TYPES}
+import auth.instant
+import auth.sessions
+import auth.tokens
+import crypto
+import json
+import uuid
+
+/// The desktop bootstrap grant lasts 24 hours from startup (`DESKTOP_BOOTSTRAP_TTL_HOURS`),
+/// and may be exchanged any number of times within it.
+pub const DESKTOP_BOOTSTRAP_TTL_MS: i64 = 86400000
+pub const DESKTOP_BOOTSTRAP_SUBJECT: str = "desktop-bootstrap"
+
+pub const GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:token-exchange"
+pub const BOOTSTRAP_TOKEN_TYPE: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
+pub const ACCESS_TOKEN_TYPE: str = "urn:ietf:params:oauth:token-type:access_token"
+
+/// Why a request was refused, in the terms of `packages/contracts/src/environmentHttp.ts`.
+pub enum Failure implements Display {
+    /// 401 `auth_invalid` / `missing_credential`.
+    MissingCredential
+    /// 401 `auth_invalid` / `invalid_credential`.
+    InvalidCredential(why: String)
+    /// 400 `invalid_request` / `invalid_scope`.
+    InvalidScope
+    /// 400 `invalid_request` / `scope_not_granted`.
+    ScopeNotGranted
+    /// 500 `internal_error`.
+    Internal(why: String)
+
+    fn from(own e: Error): Failure {
+        return Failure.Internal(e.message)
+    }
+
+    pub fn display(self): String {
+        return match self {
+            MissingCredential => "missing credential".copy(),
+            InvalidCredential(why) => "invalid credential: {why}",
+            InvalidScope => "invalid scope".copy(),
+            ScopeNotGranted => "scope not granted".copy(),
+            Internal(why) => "internal error: {why}",
+        }
+    }
+}
+
+/// `AuthenticatedSession`: who a request or a connection acts for.
+pub struct Session {
+    pub session_id: String
+    pub subject: String
+    pub method: String
+    pub scopes: List<String>
+
+    pub fn has_scope(self, scope: str): bool {
+        return self.scopes.iter().any((s) => s == scope)
+    }
+}
+
+/// An `AuthTokenExchangeRequest` that decoded: the form fields of `POST /oauth/token`.
+pub struct TokenRequest {
+    pub subject_token: String
+    pub scope: String? = None
+    pub client_label: String? = None
+    pub client_device_type: String? = None
+    pub client_os: String? = None
+    pub include_websocket_ticket: bool = false
+}
+
+/// A trimmed, non-empty field (`TrimmedNonEmptyString`); `Err` when present but empty.
+fn trimmed(form: Map<String, String>, key: str): Result<String?> {
+    if const v = form.get(key) {
+        const t = v.trim()
+        if t.len == 0 {
+            return error("`{key}` is empty")
+        }
+        return Some(t.copy())
+    }
+    return Ok(None)
+}
+
+/// The request, if it decodes as the Node server's schema decodes it. `None` means the schema
+/// would refuse it, and the Node server should answer with its own error.
+pub fn token_request(form: Map<String, String>): TokenRequest? {
+    if form.get("grant_type") != Some(GRANT_TYPE.copy()) {
+        return None
+    }
+    if form.get("subject_token_type") != Some(BOOTSTRAP_TOKEN_TYPE.copy()) {
+        return None
+    }
+    if form.get("requested_token_type") != Some(ACCESS_TOKEN_TYPE.copy()) {
+        return None
+    }
+    const subject = trimmed(form, "subject_token").ok()? ?? return None
+    const device = form.get("client_device_type")
+    if const d = device {
+        if !DEVICE_TYPES.contains(d) {
+            return None
+        }
+    }
+    const include = form.get("include_websocket_ticket")
+    if include != None && include != Some("true".copy()) {
+        return None
+    }
+    return TokenRequest {
+        subject_token: subject,
+        scope: trimmed(form, "scope").ok()?,
+        client_label: trimmed(form, "client_label").ok()?,
+        client_device_type: device.copy(),
+        client_os: trimmed(form, "client_os").ok()?,
+        include_websocket_ticket: include != None,
+    }
+}
+
+/// `Authorization: Bearer <token>`, as `parseBearerToken` reads it.
+pub fn bearer_token(authorization: String?): String? {
+    const header = authorization ?? return None
+    if !header.starts_with("Bearer ") {
+        return None
+    }
+    const token = header[7..header.len].trim()
+    return if token.len > 0 { Some(token.copy()) } else { None }
+}
+
+pub struct Auth {
+    /// The HMAC key both servers sign tokens with.
+    secret: List<u8>
+    /// The token the desktop app sent in the bootstrap envelope.
+    desktop_token: String
+    desktop_token_expires_ms: i64
+    sessions: sessions.Repository
+
+    /// Whether `token` is the desktop bootstrap token, compared in constant time.
+    pub fn is_desktop_token(self, token: str): bool {
+        const a = token.bytes().to_list()
+        const b = self.desktop_token.bytes().to_list()
+        return a.len == b.len && crypto.equal(a, b)
+    }
+
+    /// Exchanges the desktop bootstrap token for a bearer session, and a WebSocket ticket when
+    /// asked: `exchangeBootstrapCredentialForAccessToken`. The answer is the JSON of
+    /// `AuthAccessTokenResult`.
+    pub async fn exchange_desktop(self, req: TokenRequest, client: ClientMetadata): Result<json.Value, Failure> {
+        // Scopes are checked when the request is decoded, before the credential.
+        var requested: List<String>? = None
+        if const scope = req.scope {
+            requested = Some(tokens.parse_scope(scope) ?? return Err(Failure.InvalidScope))
+        }
+        const now = instant.now_ms()
+        if !self.is_desktop_token(req.subject_token) {
+            return Err(Failure.InvalidCredential("unknown bootstrap credential"))
+        }
+        if now >= self.desktop_token_expires_ms {
+            return Err(Failure.InvalidCredential("bootstrap credential expired"))
+        }
+        const grant = tokens.ADMINISTRATIVE_SCOPES
+        var granted: List<String> = []
+        if const r = requested {
+            for s in r {
+                if !grant.contains(s) {
+                    return Err(Failure.ScopeNotGranted)
+                }
+                granted.push(s.copy())
+            }
+        } else {
+            for s in grant {
+                granted.push(s.copy())
+            }
+        }
+        const claims = tokens.SessionClaims {
+            sid: uuid.v4().display(),
+            sub: DESKTOP_BOOTSTRAP_SUBJECT.copy(),
+            scopes: granted.copy(),
+            method: "bearer-access-token",
+            iat: now,
+            exp: now + tokens.SESSION_TTL_MS,
+        }
+        const token = tokens.encode_session(claims, self.secret)
+        await self.sessions.create(sessions.NewSession {
+            session_id: claims.sid.copy(),
+            subject: claims.sub.copy(),
+            scopes: granted.copy(),
+            method: claims.method.copy(),
+            client: client,
+            issued_at_ms: claims.iat,
+            expires_at_ms: claims.exp,
+        })?
+        var out = json.object()
+        out.set("access_token", json.text(token))
+        out.set("issued_token_type", json.text(ACCESS_TOKEN_TYPE))
+        out.set("token_type", json.text("Bearer"))
+        const left = claims.exp - instant.now_ms()
+        out.set("expires_in", json.int(if left > 0 { left / 1000 } else { 0 }))
+        out.set("scope", json.text(tokens.oauth_scope(granted)))
+        if req.include_websocket_ticket {
+            out.set("websocket_ticket", self.ticket_json(claims.sid))
+        }
+        return out
+    }
+
+    /// A new WebSocket ticket for a session, five minutes long: `{ticket, expiresAt}`.
+    pub fn ticket_json(self, session_id: str): json.Value {
+        const now = instant.now_ms()
+        const exp = now + tokens.WEBSOCKET_TTL_MS
+        var t = json.object()
+        t.set("ticket", json.text(self.ticket(session_id, now)))
+        t.set("expiresAt", json.text(instant.iso(exp)))
+        return t
+    }
+
+    /// A WebSocket ticket for a session, issued at `now_ms`.
+    pub fn ticket(self, session_id: str, now_ms: i64): String {
+        return tokens.encode_websocket(tokens.WebSocketClaims { sid: session_id.copy(), iat: now_ms, exp: now_ms + tokens.WEBSOCKET_TTL_MS }, self.secret)
+    }
+
+    /// The session of a bearer token: `SessionStore.verify`. A token bound to a DPoP key is
+    /// refused here, since it needs a proof the gateway does not check.
+    pub async fn authenticate_bearer(self, token: str): Result<Session, Failure> {
+        const claims = match tokens.verify_session(token, self.secret, instant.now_ms()) {
+            Ok(c) => c,
+            Err(e) => return Err(Failure.InvalidCredential(e.message.copy())),
+        }
+        const row = await self.sessions.get(claims.sid)? ?? return Err(Failure.InvalidCredential("unknown session token"))
+        if row.revoked {
+            return Err(Failure.InvalidCredential("session token revoked"))
+        }
+        if claims.jkt != None {
+            return Err(Failure.InvalidCredential("DPoP-bound access token requires DPoP authorization"))
+        }
+        return Session { session_id: claims.sid, subject: claims.sub, method: claims.method, scopes: claims.scopes }
+    }
+
+    /// The session of a WebSocket ticket: `SessionStore.verifyWebSocketToken`, which takes the
+    /// session's method, subject and scopes from its row.
+    pub async fn authenticate_ticket(self, ticket: str): Result<Session, Failure> {
+        const now = instant.now_ms()
+        const claims = match tokens.verify_websocket(ticket, self.secret, now) {
+            Ok(c) => c,
+            Err(e) => return Err(Failure.InvalidCredential(e.message.copy())),
+        }
+        const row = await self.sessions.get(claims.sid)? ?? return Err(Failure.InvalidCredential("unknown websocket session"))
+        if row.expires_at_ms <= now {
+            return Err(Failure.InvalidCredential("websocket session expired"))
+        }
+        if row.revoked {
+            return Err(Failure.InvalidCredential("websocket session revoked"))
+        }
+        return Session { session_id: row.session_id, subject: row.subject, method: row.method, scopes: row.scopes }
+    }
+
+    /// The session a `/ws` upgrade acts for: a `wsTicket` query parameter, or else a bearer
+    /// token (`authenticateWebSocketUpgrade`).
+    pub async fn authenticate_upgrade(self, ws_ticket: String?, authorization: String?): Result<Session, Failure> {
+        if const t = ws_ticket {
+            if t.trim().len > 0 {
+                return await self.authenticate_ticket(t.trim())
+            }
+        }
+        const token = bearer_token(authorization) ?? return Err(Failure.MissingCredential)
+        return await self.authenticate_bearer(token)
+    }
+}
+
+pub fn new(own secret: List<u8>, desktop_token: str, started_ms: i64, own repo: sessions.Repository): Auth {
+    return Auth { secret: secret, desktop_token: desktop_token.copy(), desktop_token_expires_ms: started_ms + DESKTOP_BOOTSTRAP_TTL_MS, sessions: repo }
+}
+
+fn form(pairs: [(str, str)]): Map<String, String> {
+    var m = Map<String, String>.new()
+    for (k, v) in pairs {
+        m[k] = v.copy()
+    }
+    return m
+}
+
+test "the Vitre app's token request decodes" {
+    const f = form([("grant_type", GRANT_TYPE), ("subject_token", " abc "), ("subject_token_type", BOOTSTRAP_TOKEN_TYPE), ("requested_token_type", ACCESS_TOKEN_TYPE), ("client_label", "Vitre"), ("client_device_type", "desktop"), ("include_websocket_ticket", "true")])
+    const r = token_request(f) ?? panic("did not decode")
+    assert r.subject_token == "abc"
+    assert r.client_label == Some("Vitre".copy())
+    assert r.client_device_type == Some("desktop".copy())
+    assert r.include_websocket_ticket
+    assert r.scope == None
+}
+
+test "requests the schema refuses are left to Node" {
+    assert token_request(form([("grant_type", "password")])) == None
+    const base = [("grant_type", GRANT_TYPE), ("subject_token_type", BOOTSTRAP_TOKEN_TYPE), ("requested_token_type", ACCESS_TOKEN_TYPE)]
+    var empty = form(base)
+    empty["subject_token"] = "  ".copy()
+    assert token_request(empty) == None
+    var phone = form(base)
+    phone["subject_token"] = "t".copy()
+    phone["client_device_type"] = "phone".copy()
+    assert token_request(phone) == None
+    var maybe = form(base)
+    maybe["subject_token"] = "t".copy()
+    maybe["include_websocket_ticket"] = "yes".copy()
+    assert token_request(maybe) == None
+}
+
+test "bearer tokens are read as parseBearerToken reads them" {
+    assert bearer_token(Some("Bearer abc ".copy())) == Some("abc".copy())
+    assert bearer_token(Some("bearer abc".copy())) == None
+    assert bearer_token(Some("Bearer   ".copy())) == None
+    assert bearer_token(Some("DPoP abc".copy())) == None
+    assert bearer_token(None) == None
+}
