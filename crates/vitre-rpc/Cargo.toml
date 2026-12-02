@@ -29,3 +29,6 @@ name = "spike_typed"
 
 [[example]]
 name = "spike_gateway"
+
+[[example]]
+name = "spike_config"

@@ -3,12 +3,17 @@
 #
 # It starts the gateway as crates/vitre-sidecar starts the sidecar and checks:
 #   (a) a method the gateway answers natively (server.probe);
-#   (b) a method it forwards to Node (server.getConfig);
+#   (b) a method it forwards to Node (server.getTraceDiagnostics);
 #   (c) a stream paced by Acks through it (orchestration.subscribeShell);
 #   (d) Interrupt of that stream;
 #   (e) SIGTERM to the gateway, or to its process group, takes everything down, and the
 #       gateway exits when its Node child dies;
-# then runs the app's own live spikes (spike_rpc, spike_typed, spike_client) against it.
+# then runs the app's own live spikes (spike_rpc, spike_typed, spike_client) against it, and
+# slice 2's spike_config:
+#   (f) settings, keybindings and getConfig answered by the gateway as Node answers them, from
+#       the same files, leaving the same files;
+#   (g) settings.json and keybindings.json edited by hand reach a subscribeServerConfig
+#       subscriber, one chunk per Ack.
 #
 # Needs: Node 24 on PATH, apps/server built (pnpm --filter t3 build:bundle), cargo, python3,
 # and UNI pointing at a Uni compiler (see apps/server-uni/README.md).
@@ -61,8 +66,9 @@ run spike_gateway env VITRE_SIDECAR_BINARY="$gateway" VITRE_SPIKE_HOME="$scratch
     cargo run -q -p vitre-rpc --example spike_gateway
 expect spike_gateway '\[uni-gateway\] native server.probe' "(a) server.probe answered by the gateway"
 expect spike_gateway '(a) native server.probe OK' "(a) the app got {} back"
-expect spike_gateway '\[uni-gateway\] forward server.getConfig' "(b) server.getConfig forwarded to Node"
-expect spike_gateway '(b) proxied server.getConfig OK' "(b) the app got Node's config"
+expect spike_gateway '\[uni-gateway\] forward server.getTraceDiagnostics' "(b) server.getTraceDiagnostics forwarded to Node"
+expect spike_gateway '(b) proxied server.getTraceDiagnostics OK' "(b) the app got Node's answer"
+expect spike_gateway '\[uni-gateway\] native server.getConfig' "server.getConfig answered by the gateway"
 expect spike_gateway '(c) subscribeShell with Ack pacing OK' "(c) the shell stream synchronized, one chunk per Ack"
 expect spike_gateway '\[uni-gateway\] interrupt #' "(d) Interrupt passed on under Node's id"
 expect spike_gateway '(d) Interrupt OK' "(d) the stream ended with an interrupted Exit"
@@ -77,6 +83,15 @@ run spike_typed env VITRE_NODE="$gateway" T3_SERVER_ENTRY="$entry" \
     VITRE_SPIKE_HOME="$scratch/home-typed" cargo run -q -p vitre-rpc --example spike_typed
 run spike_client env VITRE_NODE="$gateway" T3_SERVER_ENTRY="$entry" \
     VITRE_SPIKE_HOME="$scratch/home-client" cargo run -q -p vitre-client --example spike_client
+
+# (f) and (g): slice 2, Node alone and then the gateway from the same files.
+run spike_config env VITRE_GATEWAY="$gateway" VITRE_SPIKE_HOME="$scratch/home-config" \
+    cargo run -q -p vitre-rpc --example spike_config
+expect spike_config '\[uni-gateway\] native server.updateSettings' "(f) server.updateSettings answered by the gateway"
+expect spike_config '(a) the gateway answered all' "(f) every answer and file the same as Node's"
+expect spike_config 'an edit to settings.json by hand reached' "(g) settings.json edited by hand reached the subscriber"
+expect spike_config 'one chunk per Ack' "(g) one chunk per Ack"
+expect spike_config 'an edit to keybindings.json by hand reached' "(g) keybindings.json edited by hand reached the subscriber"
 
 # (e)
 run shutdown python3 -I apps/server-uni/scripts/shutdown_check.py "$gateway" "$entry" "$scratch/shutdown"

@@ -2,7 +2,7 @@
 //! sidecar and asserts each part of the strangler path, failing on the first that breaks:
 //!
 //! (a) `server.probe`, which the gateway answers natively;
-//! (b) `server.getConfig`, which it forwards to its Node child;
+//! (b) `server.getTraceDiagnostics`, which it forwards to its Node child;
 //! (c) `orchestration.subscribeShell`, a stream paced by Acks through the gateway;
 //! (d) `Interrupt` of that stream, answered with an interrupted `Exit`;
 //! plus the native HTTP routes and a refused `/ws` upgrade. Shutdown (e) is checked by
@@ -104,11 +104,21 @@ async fn run(sidecar: &Sidecar) -> anyhow::Result<()> {
     anyhow::ensure!(probe == json!({}), "server.probe answered {probe}");
     println!("[gateway-spike] (a) native server.probe OK: {probe}");
 
+    let diagnostics = session
+        .call("server.getTraceDiagnostics", json!({}))
+        .await?;
+    anyhow::ensure!(
+        diagnostics.is_object(),
+        "server.getTraceDiagnostics answered {diagnostics}"
+    );
+    println!("[gateway-spike] (b) proxied server.getTraceDiagnostics OK");
+
+    // Native since slice 2, with parts of its answer asked of Node.
     let config = session.call("server.getConfig", json!({})).await?;
     for key in ["environment", "settings", "providers", "keybindings"] {
         anyhow::ensure!(config.get(key).is_some(), "server.getConfig has no `{key}`");
     }
-    println!("[gateway-spike] (b) proxied server.getConfig OK");
+    println!("[gateway-spike] native server.getConfig OK");
 
     let latency = session.ping(Duration::from_secs(5)).await?;
     println!("[gateway-spike] ping/pong OK ({latency:?})");
