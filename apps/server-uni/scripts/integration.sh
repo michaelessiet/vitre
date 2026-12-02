@@ -1,0 +1,85 @@
+#!/bin/sh
+# Live integration test of the Uni gateway with the real Node server as its child.
+#
+# It starts the gateway as crates/vitre-sidecar starts the sidecar and checks:
+#   (a) a method the gateway answers natively (server.probe);
+#   (b) a method it forwards to Node (server.getConfig);
+#   (c) a stream paced by Acks through it (orchestration.subscribeShell);
+#   (d) Interrupt of that stream;
+#   (e) SIGTERM to the gateway, or to its process group, takes everything down, and the
+#       gateway exits when its Node child dies;
+# then runs the app's own live spikes (spike_rpc, spike_typed, spike_client) against it.
+#
+# Needs: Node 24 on PATH, apps/server built (pnpm --filter t3 build:bundle), cargo, python3,
+# and UNI pointing at a Uni compiler (see apps/server-uni/README.md).
+#
+#   UNI=/path/to/uni apps/server-uni/scripts/integration.sh
+#
+# SKIP_BUILD=1 reuses apps/server-uni/build/vitre-server. Logs go to .t3/gateway-integration.
+set -eu
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+cd "$root"
+gateway="$root/apps/server-uni/build/vitre-server"
+entry="$root/apps/server/dist/bin.mjs"
+scratch="$root/.t3/gateway-integration"
+
+if [ ! -f "$entry" ]; then
+    echo "apps/server is not built: run pnpm --filter t3 build:bundle" >&2
+    exit 1
+fi
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    apps/server-uni/scripts/build.sh
+fi
+rm -rf "$scratch"
+mkdir -p "$scratch"
+export VITRE_GATEWAY_TRACE=1
+
+run() {
+    name=$1
+    shift
+    printf '%s ... ' "$name"
+    if "$@" > "$scratch/$name.log" 2>&1; then
+        echo ok
+    else
+        echo "FAILED (log: $scratch/$name.log)"
+        tail -30 "$scratch/$name.log"
+        exit 1
+    fi
+}
+
+expect() {
+    if grep -q "$2" "$scratch/$1.log"; then
+        echo "  $3"
+    else
+        echo "  FAILED: $3 (no \"$2\" in $scratch/$1.log)"
+        exit 1
+    fi
+}
+
+# (a)-(d), with the gateway as a native sidecar binary (VITRE_SIDECAR_BINARY).
+run spike_gateway env VITRE_SIDECAR_BINARY="$gateway" VITRE_SPIKE_HOME="$scratch/home-gateway" \
+    cargo run -q -p vitre-rpc --example spike_gateway
+expect spike_gateway '\[uni-gateway\] native server.probe' "(a) server.probe answered by the gateway"
+expect spike_gateway '(a) native server.probe OK' "(a) the app got {} back"
+expect spike_gateway '\[uni-gateway\] forward server.getConfig' "(b) server.getConfig forwarded to Node"
+expect spike_gateway '(b) proxied server.getConfig OK' "(b) the app got Node's config"
+expect spike_gateway '(c) subscribeShell with Ack pacing OK' "(c) the shell stream synchronized, one chunk per Ack"
+expect spike_gateway '\[uni-gateway\] interrupt #' "(d) Interrupt passed on under Node's id"
+expect spike_gateway '(d) Interrupt OK' "(d) the stream ended with an interrupted Exit"
+
+# The app's spikes, with the gateway in Node's place and no change to the app: VITRE_NODE is
+# the gateway, and the entry argument is a dummy (or the real entry, which it then runs).
+echo dummy > "$scratch/dummy-entry"
+run spike_rpc env VITRE_NODE="$gateway" T3_SERVER_ENTRY="$scratch/dummy-entry" \
+    VITRE_GATEWAY_SERVER_ENTRY="$entry" VITRE_SPIKE_HOME="$scratch/home-rpc" \
+    cargo run -q -p vitre-rpc --example spike_rpc
+run spike_typed env VITRE_NODE="$gateway" T3_SERVER_ENTRY="$entry" \
+    VITRE_SPIKE_HOME="$scratch/home-typed" cargo run -q -p vitre-rpc --example spike_typed
+run spike_client env VITRE_NODE="$gateway" T3_SERVER_ENTRY="$entry" \
+    VITRE_SPIKE_HOME="$scratch/home-client" cargo run -q -p vitre-client --example spike_client
+
+# (e)
+run shutdown python3 -I apps/server-uni/scripts/shutdown_check.py "$gateway" "$entry" "$scratch/shutdown"
+grep '^\[shutdown\]' "$scratch/shutdown.log" | sed 's/^/  (e) /'
+
+echo PASS
