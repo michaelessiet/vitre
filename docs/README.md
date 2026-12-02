@@ -5,6 +5,7 @@
 - Architecture
   - [Overview](./architecture/overview.md)
   - [Runtime modes](./architecture/runtime-modes.md)
+  - [Rewriting the sidecar in Uni](./uni-sidecar.md)
 - User guides
   - [Keybindings](./user/keybindings.md)
   - [Native mobile devices](./mobile-devices.md)
