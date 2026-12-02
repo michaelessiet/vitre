@@ -1,0 +1,761 @@
+//! Keybindings: the rules in `keybindings.json`, the defaults, and the resolved keymap the app
+//! gets, as `apps/server/src/keybindings.ts`, `packages/shared/src/keybindings.ts` and
+//! `packages/contracts/src/keybindings.ts` make them. Nothing here touches a file: the store
+//! (`config/store.uni`) reads and writes, this module decides.
+import config.issues
+import json
+
+/// `MAX_KEYBINDINGS_COUNT`: rules kept, the latest winning.
+pub const MAX_KEYBINDINGS_COUNT: i64 = 256
+const MAX_VALUE_LENGTH: i64 = 64
+const MAX_WHEN_LENGTH: i64 = 256
+const MAX_WHEN_DEPTH: i64 = 64
+const MAX_SCRIPT_ID_LENGTH: i64 = 24
+
+/// `STATIC_KEYBINDING_COMMANDS`, in the contract's order (the order of its error message).
+const COMMANDS: [str; 55] = [
+    "sidebar.toggle", "terminal.toggle", "terminal.split", "terminal.splitVertical", "terminal.new",
+    "terminal.close", "rightPanel.toggle", "rightPanel.closeSurface", "rightPanel.nextSurface",
+    "rightPanel.previousSurface", "diff.toggle", "search.toggle", "graph.toggle", "graph.build",
+    "editor.showCompletions", "file.save", "fileTree.toggleFocus", "fileTree.newFile",
+    "fileTree.newDirectory", "fileTree.rename", "fileTree.search", "quickSearch.open",
+    "quickSearch.content", "preview.toggle", "preview.refresh", "preview.focusUrl", "preview.zoomIn",
+    "preview.zoomOut", "preview.resetZoom", "commandPalette.toggle", "chat.new", "chat.newLocal",
+    "workspaceRoots.manage", "editor.openFavorite", "modelPicker.toggle", "modelPicker.jump.1",
+    "modelPicker.jump.2", "modelPicker.jump.3", "modelPicker.jump.4", "modelPicker.jump.5",
+    "modelPicker.jump.6", "modelPicker.jump.7", "modelPicker.jump.8", "modelPicker.jump.9",
+    "thread.previous", "thread.next", "thread.jump.1", "thread.jump.2", "thread.jump.3",
+    "thread.jump.4", "thread.jump.5", "thread.jump.6", "thread.jump.7", "thread.jump.8", "thread.jump.9",
+]
+
+/// One rule as `keybindings.json` holds it (`KeybindingRule`), decoded: text trimmed.
+pub struct Rule {
+    pub key: String
+    pub command: String
+    pub when: String? = None
+
+    /// The rule as the file writes it: `when` only when there is one.
+    pub fn to_json(self): json.Value {
+        var o = json.object()
+        o.set("key", json.text(self.key))
+        o.set("command", json.text(self.command))
+        if const w = self.when {
+            o.set("when", json.text(w))
+        }
+        return o
+    }
+
+    /// `isSameKeybindingRule`: the same command, key and condition.
+    pub fn same(self, other: Rule): bool {
+        return self.command == other.command && self.key == other.key && self.when == other.when
+    }
+}
+
+fn rule(key: str, command: str): Rule {
+    return Rule { key: key.copy(), command: command.copy() }
+}
+
+fn rule_when(key: str, command: str, when: str): Rule {
+    return Rule { key: key.copy(), command: command.copy(), when: Some(when.copy()) }
+}
+
+/// `DEFAULT_KEYBINDINGS`.
+pub fn defaults(): List<Rule> {
+    var r: List<Rule> = [
+        rule("mod+b", "sidebar.toggle"),
+        rule("ctrl+`", "terminal.toggle"),
+        rule_when("mod+r", "terminal.toggle", "!previewFocus"),
+        rule("mod+alt+b", "rightPanel.toggle"),
+        rule("mod+j", "rightPanel.toggle"),
+        rule_when("mod+d", "terminal.split", "terminalFocus"),
+        rule_when("mod+shift+d", "terminal.splitVertical", "terminalFocus"),
+        rule_when("mod+n", "terminal.new", "terminalFocus"),
+        rule_when("mod+t", "terminal.new", "terminalFocus"),
+        rule_when("mod+w", "terminal.close", "terminalFocus"),
+        rule_when("mod+w", "rightPanel.closeSurface", "!terminalFocus"),
+        rule_when("mod+d", "diff.toggle", "!terminalFocus"),
+        rule("mod+shift+g", "graph.toggle"),
+        rule("mod+shift+f", "quickSearch.content"),
+        rule_when("mod+p", "quickSearch.open", "!terminalFocus || macPlatform"),
+        rule("mod+shift+j", "preview.toggle"),
+        rule_when("mod+r", "preview.refresh", "previewFocus"),
+        rule_when("mod+l", "preview.focusUrl", "previewFocus"),
+        rule_when("mod+=", "preview.zoomIn", "previewFocus"),
+        rule_when("mod++", "preview.zoomIn", "previewFocus"),
+        rule_when("mod+-", "preview.zoomOut", "previewFocus"),
+        rule_when("mod+0", "preview.resetZoom", "previewFocus"),
+        rule("mod+shift+p", "commandPalette.toggle"),
+        rule_when("mod+n", "chat.new", "!terminalFocus && !fileTreeFocus"),
+        rule_when("mod+shift+o", "chat.new", "!terminalFocus"),
+        rule_when("mod+shift+n", "chat.newLocal", "!terminalFocus && !fileTreeFocus"),
+        rule_when("mod+shift+m", "modelPicker.toggle", "!terminalFocus"),
+        rule_when("mod+i", "editor.showCompletions", "editorFocus"),
+        rule_when("mod+s", "file.save", "!terminalFocus"),
+        rule("mod+shift+e", "fileTree.toggleFocus"),
+        rule_when("mod+shift+n", "fileTree.newDirectory", "fileTreeFocus"),
+        rule_when("mod+n", "fileTree.newFile", "fileTreeFocus"),
+        rule_when("f2", "fileTree.rename", "fileTreeFocus"),
+        rule("mod+o", "editor.openFavorite"),
+        rule("mod+shift+[", "rightPanel.previousSurface"),
+        rule("mod+shift+]", "rightPanel.nextSurface"),
+        rule_when("ctrl+shift+tab", "rightPanel.previousSurface", "rightPanelFocus"),
+        rule_when("ctrl+tab", "rightPanel.nextSurface", "rightPanelFocus"),
+        rule_when("ctrl+shift+tab", "thread.previous", "!rightPanelFocus"),
+        rule_when("ctrl+tab", "thread.next", "!rightPanelFocus"),
+    ]
+    for i in 1..10 {
+        r.push(rule("mod+{i}", "thread.jump.{i}"))
+    }
+    for i in 1..10 {
+        r.push(rule_when("mod+{i}", "modelPicker.jump.{i}", "modelPickerOpen"))
+    }
+    return r
+}
+
+/// `SUPERSEDED_DEFAULT_KEYBINDINGS`: defaults that changed, rewritten at startup when the user
+/// never touched them.
+fn superseded(): List<Rule> {
+    return [
+        rule_when("mod+p", "quickSearch.open", "!terminalFocus"),
+        rule_when("mod+shift+p", "commandPalette.toggle", "!terminalFocus"),
+        rule_when("mod+shift+f", "quickSearch.content", "!terminalFocus"),
+        rule_when("mod+shift+g", "graph.toggle", "!terminalFocus"),
+        rule_when("mod+shift+[", "rightPanel.previousSurface", "rightPanelFocus"),
+        rule_when("mod+shift+]", "rightPanel.nextSurface", "rightPanelFocus"),
+    ]
+}
+
+// ---------- shortcuts ----------
+
+/// `KeybindingShortcut`.
+pub struct Shortcut {
+    pub key: String
+    pub meta: bool = false
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub mod_key: bool = false
+
+    pub fn to_json(self): json.Value {
+        var o = json.object()
+        o.set("key", json.text(self.key))
+        o.set("metaKey", json.boolean(self.meta))
+        o.set("ctrlKey", json.boolean(self.ctrl))
+        o.set("shiftKey", json.boolean(self.shift))
+        o.set("altKey", json.boolean(self.alt))
+        o.set("modKey", json.boolean(self.mod_key))
+        return o
+    }
+}
+
+/// `parseKeybindingShortcut`: `mod+shift+k` and the like; `None` when it is not one.
+pub fn parse_shortcut(value: str): Shortcut? {
+    var tokens: List<String> = []
+    for t in value.to_lower().split("+") {
+        tokens.push(t.trim().copy())
+    }
+    var trailing = 0
+    while tokens.len > 0 && tokens[tokens.len - 1] == "" {
+        trailing += 1
+        _ = tokens.pop()
+    }
+    if trailing > 0 {
+        tokens.push("+".copy())
+    }
+    for t in tokens {
+        if t.len == 0 {
+            return None
+        }
+    }
+    if tokens.len == 0 {
+        return None
+    }
+    var s = Shortcut { key: String.new() }
+    var have_key = false
+    for t in tokens {
+        if t == "cmd" || t == "meta" {
+            s.meta = true
+        } else if t == "ctrl" || t == "control" {
+            s.ctrl = true
+        } else if t == "shift" {
+            s.shift = true
+        } else if t == "alt" || t == "option" {
+            s.alt = true
+        } else if t == "mod" {
+            s.mod_key = true
+        } else {
+            if have_key {
+                return None
+            }
+            have_key = true
+            s.key = if t == "space" { " ".copy() } else if t == "esc" { "escape".copy() } else { t.copy() }
+        }
+    }
+    if !have_key {
+        return None
+    }
+    return s
+}
+
+/// `encodeShortcut`: the shortcut written back as text, in a fixed order.
+fn encode_shortcut(s: Shortcut): String? {
+    var parts: List<String> = []
+    if s.mod_key {
+        parts.push("mod".copy())
+    }
+    if s.meta {
+        parts.push("meta".copy())
+    }
+    if s.ctrl {
+        parts.push("ctrl".copy())
+    }
+    if s.alt {
+        parts.push("alt".copy())
+    }
+    if s.shift {
+        parts.push("shift".copy())
+    }
+    if s.key.len == 0 || (s.key != "+" && s.key.contains("+")) {
+        return None
+    }
+    parts.push(if s.key == " " { "space".copy() } else { s.key.copy() })
+    return parts.join("+")
+}
+
+// ---------- `when` conditions ----------
+
+/// A token of a condition: `i` an identifier (with its text), `!`, `&`, `|`, `(`, `)`.
+struct Token {
+    kind: u8
+    text: String = String.new()
+}
+
+fn is_ident_start(c: u8): bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_ident(c: u8): bool {
+    return is_ident_start(c) || (c >= 48 && c <= 57) || c == 46 || c == 45
+}
+
+fn is_space(c: u8): bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+fn tokenize(e: str): List<Token>? {
+    var out: List<Token> = []
+    var i = 0
+    while i < e.len {
+        const c = e[i]
+        if is_space(c) {
+            i += 1
+        } else if c == 38 && i + 1 < e.len && e[i + 1] == 38 {
+            out.push(Token { kind: 38 })
+            i += 2
+        } else if c == 124 && i + 1 < e.len && e[i + 1] == 124 {
+            out.push(Token { kind: 124 })
+            i += 2
+        } else if c == 33 || c == 40 || c == 41 {
+            out.push(Token { kind: c })
+            i += 1
+        } else if is_ident_start(c) {
+            var j = i + 1
+            while j < e.len && is_ident(e[j]) {
+                j += 1
+            }
+            out.push(Token { kind: 105, text: e[i..j].copy() })
+            i = j
+        } else {
+            return None
+        }
+    }
+    return out
+}
+
+fn node_ident(name: str): json.Value {
+    var o = json.object()
+    o.set("type", json.text("identifier"))
+    o.set("name", json.text(name))
+    return o
+}
+
+fn node_not(own node: json.Value): json.Value {
+    var o = json.object()
+    o.set("type", json.text("not"))
+    o.set("node", node)
+    return o
+}
+
+fn node_binary(kind: str, own left: json.Value, own right: json.Value): json.Value {
+    var o = json.object()
+    o.set("type", json.text(kind))
+    o.set("left", left)
+    o.set("right", right)
+    return o
+}
+
+fn kind_at(tokens: [Token], i: i64): u8 {
+    return if i < tokens.len { tokens[i].kind } else { 0 }
+}
+
+fn parse_primary(tokens: [Token], mut i: i64, depth: i64): json.Value? {
+    if depth > MAX_WHEN_DEPTH || i >= tokens.len {
+        return None
+    }
+    if tokens[i].kind == 105 {
+        const n = node_ident(tokens[i].text)
+        i += 1
+        return n
+    }
+    if tokens[i].kind == 40 {
+        i += 1
+        const inner = parse_or(tokens, mut i, depth + 1)?
+        if kind_at(tokens, i) != 41 {
+            return None
+        }
+        i += 1
+        return inner
+    }
+    return None
+}
+
+fn parse_unary(tokens: [Token], mut i: i64, depth: i64): json.Value? {
+    var nots = 0
+    while kind_at(tokens, i) == 33 {
+        i += 1
+        nots += 1
+        if nots > MAX_WHEN_DEPTH {
+            return None
+        }
+    }
+    var node = parse_primary(tokens, mut i, depth)?
+    while nots > 0 {
+        node = node_not(node)
+        nots -= 1
+    }
+    return node
+}
+
+fn parse_and(tokens: [Token], mut i: i64, depth: i64): json.Value? {
+    var left = parse_unary(tokens, mut i, depth)?
+    while kind_at(tokens, i) == 38 {
+        i += 1
+        const right = parse_unary(tokens, mut i, depth)?
+        left = node_binary("and", left, right)
+    }
+    return left
+}
+
+fn parse_or(tokens: [Token], mut i: i64, depth: i64): json.Value? {
+    var left = parse_and(tokens, mut i, depth)?
+    while kind_at(tokens, i) == 124 {
+        i += 1
+        const right = parse_and(tokens, mut i, depth)?
+        left = node_binary("or", left, right)
+    }
+    return left
+}
+
+/// `parseKeybindingWhenExpression`: the condition's syntax tree (`KeybindingWhenNode`).
+pub fn parse_when(e: str): json.Value? {
+    const tokens = tokenize(e)?
+    if tokens.len == 0 {
+        return None
+    }
+    var i = 0
+    const ast = parse_or(tokens, mut i, 0)?
+    if i != tokens.len {
+        return None
+    }
+    return ast
+}
+
+// ---------- resolving ----------
+
+/// `compileResolvedKeybindingRule`: the rule as the app uses it (`ResolvedKeybindingRule`).
+pub fn compile(r: Rule): json.Value? {
+    const shortcut = parse_shortcut(r.key)?
+    var o = json.object()
+    o.set("command", json.text(r.command))
+    o.set("shortcut", shortcut.to_json())
+    if const w = r.when {
+        o.set("whenAst", parse_when(w)?)
+    }
+    return o
+}
+
+/// `compileResolvedKeybindingsConfig`: the rules that compile, the last 256.
+pub fn compile_all(rules: [Rule]): List<json.Value> {
+    var out: List<json.Value> = []
+    for r in rules {
+        if const c = compile(r) {
+            out.push(c)
+        }
+    }
+    while out.len > MAX_KEYBINDINGS_COUNT {
+        _ = out.remove(0)
+    }
+    return out
+}
+
+/// `mergeWithDefaultKeybindings`: the defaults for commands the user did not bind, then the
+/// user's rules, keeping the last 256.
+pub fn merge_with_defaults(own custom: List<json.Value>): json.Value {
+    var out = json.array()
+    const resolved_defaults = compile_all(defaults())
+    if custom.len == 0 {
+        for d in resolved_defaults {
+            out.push(d.copy())
+        }
+        return out
+    }
+    var overridden = Set<String>.new()
+    for c in custom {
+        if const cmd = c.get("command").as_text() {
+            _ = overridden.insert(cmd)
+        }
+    }
+    var merged: List<json.Value> = []
+    for d in resolved_defaults {
+        const cmd = d.get("command").as_text() ?? "".copy()
+        if !overridden.contains(cmd) {
+            merged.push(d.copy())
+        }
+    }
+    for c in custom {
+        merged.push(c.copy())
+    }
+    var start = 0
+    if merged.len > MAX_KEYBINDINGS_COUNT {
+        start = merged.len - MAX_KEYBINDINGS_COUNT
+    }
+    for i in start..merged.len {
+        out.push(merged[i].copy())
+    }
+    return out
+}
+
+/// The app's keymap from the user's rules.
+pub fn resolve(rules: [Rule]): json.Value {
+    return merge_with_defaults(compile_all(rules))
+}
+
+// ---------- decoding ----------
+
+fn command_ok(c: str): bool {
+    const all = COMMANDS
+    for x in all {
+        if x == c {
+            return true
+        }
+    }
+    if !c.starts_with("script.") || !c.ends_with(".run") || c.len <= 11 {
+        return false
+    }
+    const id = c[7..c.len - 4]
+    if id.len > MAX_SCRIPT_ID_LENGTH {
+        return false
+    }
+    for i in 0..id.len {
+        const ch = id[i]
+        const ok = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || (ch == 45 && i > 0)
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+/// The message Effect gives for a command that is not one, at `path`.
+fn command_issue(v: json.Value, path: str): String {
+    var names: List<String> = []
+    const all = COMMANDS
+    for x in all {
+        names.push(issues.show(json.text(x)))
+    }
+    const got = issues.show(v)
+    if v.as_text() == None {
+        return issues.at("Expected {names.join(" | ")}, got {got}", path)
+    }
+    return "{issues.at("Expected {names.join(" | ")}, got {got}", path)}\n{issues.at("Expected a value matching ^(script\\.)([\\s\\S]*?)(\\.run)$, got {got}", path)}"
+}
+
+/// A key or condition: trimmed text of 1 to `max` bytes.
+fn bounded(v: json.Value, path: str, max: i64): Result<String> {
+    const t = v.as_text() ?? return error(issues.at("Expected string, got {issues.show(v)}", path))
+    const trimmed = t.trim().copy()
+    if trimmed.len < 1 {
+        return error(issues.at("Expected a value with a length of at least 1, got {issues.show(json.text(trimmed))}", path))
+    }
+    if trimmed.len > max {
+        return error(issues.at("Expected a value with a length of at most {max}, got {issues.show(json.text(trimmed))}", path))
+    }
+    return trimmed
+}
+
+/// Decodes `{ key, command, when? }` (`KeybindingRule`, and the payloads of the keybinding
+/// methods, which have the same fields). The error is Effect's message for the first problem.
+pub fn decode_rule(v: json.Value, path: str): Result<Rule> {
+    match v {
+        Object(_) => {}
+        _ => return error(issues.at("Expected object, got {issues.show(v)}", path)),
+    }
+    const kp = issues.key(path, "key")
+    if !v.has("key") {
+        return error(issues.at("Missing key", kp))
+    }
+    const key = bounded(v.get("key"), kp, MAX_VALUE_LENGTH)?
+    const cp = issues.key(path, "command")
+    if !v.has("command") {
+        return error(issues.at("Missing key", cp))
+    }
+    const command = v.get("command").as_text() ?? return error(command_issue(v.get("command"), cp))
+    if !command_ok(command) {
+        return error(command_issue(v.get("command"), cp))
+    }
+    var when: String? = None
+    if v.has("when") {
+        when = Some(bounded(v.get("when"), issues.key(path, "when"), MAX_WHEN_LENGTH)?)
+    }
+    return Rule { key: key, command: command, when: when }
+}
+
+/// What reading `keybindings.json` found: the rules that are valid, and an issue for each
+/// entry that is not (`loadRuntimeCustomKeybindingsConfig`).
+pub struct Loaded {
+    pub rules: List<Rule> = []
+    pub issues: json.Value = json.array()
+}
+
+fn issue_invalid(index: i64, detail: str): json.Value {
+    var o = json.object()
+    o.set("kind", json.text("keybindings.invalid-entry"))
+    o.set("message", json.text(issues.trimmed_message(detail)))
+    o.set("index", json.int(index))
+    return o
+}
+
+pub fn issue_malformed(detail: str): json.Value {
+    var o = json.object()
+    o.set("kind", json.text("keybindings.malformed-config"))
+    o.set("message", json.text(issues.trimmed_message(detail)))
+    return o
+}
+
+/// The entries of the file's text, or Effect's message for text that is not a JSON array.
+pub fn entries(text: str): Result<List<json.Value>> {
+    const v = issues.parse_lenient(text)?
+    return match v {
+        Array(items) => items.copy(),
+        _ => error("SchemaError: Expected array, got {issues.show(v)}"),
+    }
+}
+
+/// Reads the file's text as the server does at runtime: bad entries become issues.
+pub fn load(text: str): Loaded {
+    var out = Loaded {}
+    const items = match entries(text) {
+        Ok(items) => items,
+        Err(e) => {
+            out.issues.push(issue_malformed("expected JSON array ({e.message})"))
+            return out
+        }
+    }
+    for i, item in items {
+        match decode_rule(item, "") {
+            Ok(r) => {
+                if compile(r) == None {
+                    out.issues.push(issue_invalid(i, "SchemaError: Invalid keybinding rule"))
+                } else {
+                    out.rules.push(r)
+                }
+            }
+            Err(e) => out.issues.push(issue_invalid(i, "SchemaError: {e.message}")),
+        }
+    }
+    return out
+}
+
+/// The file's text for some rules: pretty JSON and a newline, as Node writes it.
+pub fn encode(rules: [Rule]): String {
+    var a = json.array()
+    for r in rules {
+        a.push(r.to_json())
+    }
+    return "{a.pretty()}\n"
+}
+
+fn capped(own rules: List<Rule>): List<Rule> {
+    var out = rules
+    while out.len > MAX_KEYBINDINGS_COUNT {
+        _ = out.remove(0)
+    }
+    return out
+}
+
+/// `upsertKeybindingRule`: the rule replaces an identical one (and `replace`, when given)
+/// and goes last.
+pub fn upsert(current: [Rule], r: Rule, replace: Rule?): List<Rule> {
+    var out: List<Rule> = []
+    for e in current {
+        var keep = !e.same(r)
+        if const target = replace {
+            keep = keep && !e.same(target)
+        }
+        if keep {
+            out.push(e.copy())
+        }
+    }
+    out.push(r.copy())
+    return capped(out)
+}
+
+/// `removeKeybindingRule`: every identical rule goes.
+pub fn remove(current: [Rule], target: Rule): List<Rule> {
+    var out: List<Rule> = []
+    for e in current {
+        if !e.same(target) {
+            out.push(e.copy())
+        }
+    }
+    return out
+}
+
+/// `keybindingShortcutContext`: the shortcut in its written form and the condition.
+fn shortcut_context(r: Rule): String? {
+    const s = parse_shortcut(r.key)?
+    const enc = encode_shortcut(s)?
+    return "{enc}\u{0}{r.when ?? "".copy()}"
+}
+
+fn same_context(a: Rule, b: Rule): bool {
+    const ca = shortcut_context(a) ?? return false
+    const cb = shortcut_context(b) ?? return false
+    return ca == cb
+}
+
+/// `syncDefaultKeybindingsOnStartup`, for a file that exists and has no issues: untouched
+/// copies of superseded defaults are rewritten, and defaults for commands the file does not
+/// bind are added unless their shortcut is taken. `None` when the file needs no change.
+pub fn sync_defaults(rules: [Rule]): List<Rule>? {
+    const all_defaults = defaults()
+    const stale = superseded()
+    var migrated = false
+    var custom: List<Rule> = []
+    for e in rules {
+        var replaced = false
+        for s in stale {
+            if e.same(s) {
+                for d in all_defaults {
+                    if d.command == e.command && !replaced {
+                        if !e.same(d) {
+                            custom.push(d.copy())
+                            migrated = true
+                            replaced = true
+                        }
+                    }
+                }
+            }
+        }
+        if !replaced {
+            custom.push(e.copy())
+        }
+    }
+    var commands = Set<String>.new()
+    for e in custom {
+        _ = commands.insert(e.command.copy())
+    }
+    var missing: List<Rule> = []
+    for d in all_defaults {
+        if commands.contains(d.command) {
+            continue
+        }
+        var conflict = false
+        for e in custom {
+            if same_context(e, d) {
+                conflict = true
+            }
+        }
+        if !conflict {
+            missing.push(d.copy())
+        }
+    }
+    if missing.len == 0 && !migrated {
+        return None
+    }
+    for m in missing {
+        custom.push(m.copy())
+    }
+    return capped(custom)
+}
+
+test "shortcuts parse as Node parses them" {
+    const s = parse_shortcut("Mod+Shift+K") ?? panic("no shortcut")
+    assert s.key == "k" && s.mod_key && s.shift && !s.ctrl
+    assert (parse_shortcut("mod++") ?? panic("plus")).key == "+"
+    assert (parse_shortcut("mod+") ?? panic("plus")).key == "+"
+    assert (parse_shortcut("ctrl+space") ?? panic("space")).key == " "
+    assert parse_shortcut("a+b") == None
+    assert parse_shortcut("mod+shift") == None
+    // As in Node, an empty value is the key "+" (rules never have one: keys are not empty).
+    assert (parse_shortcut("") ?? panic("empty")).key == "+"
+    assert encode_shortcut(parse_shortcut("shift+mod+K") ?? panic("x")) == Some("mod+shift+k".copy())
+}
+
+test "conditions parse into Node's syntax tree" {
+    const ast = parse_when("!terminalFocus && !fileTreeFocus") ?? panic("no ast")
+    assert ast.to_json() == "\{\"type\":\"and\",\"left\":\{\"type\":\"not\",\"node\":\{\"type\":\"identifier\",\"name\":\"terminalFocus\"\}\},\"right\":\{\"type\":\"not\",\"node\":\{\"type\":\"identifier\",\"name\":\"fileTreeFocus\"\}\}\}"
+    assert (parse_when("a || b && c") ?? panic("x")).get("type").as_text() == Some("or".copy())
+    assert parse_when("((") == None
+    assert parse_when("a b") == None
+    assert parse_when("") == None
+    assert (parse_when("(a)") ?? panic("x")).get("name").as_text() == Some("a".copy())
+}
+
+test "the default keymap has every default rule" {
+    const d = defaults()
+    assert d.len == 58
+    assert resolve([]).len() == 58
+}
+
+fn message_of(r: Result<Rule>): String {
+    if const e = r.err() {
+        return e.message.copy()
+    }
+    return String.new()
+}
+
+test "rules decode with Effect's messages" {
+    const ok = decode_rule(json.parse("\{\"key\":\"  mod+k \",\"command\":\"script.build-1.run\",\"when\":\" a \"\}")?, "")?
+    assert ok.key == "mod+k" && ok.when == Some("a".copy())
+    const missing = decode_rule(json.parse("\{\"key\":\"mod+k\"\}")?, "")
+    assert message_of(missing) == "Missing key\n  at [\"command\"]"
+    const not_object = decode_rule(json.int(5), "")
+    assert message_of(not_object) == "Expected object, got 5"
+    const empty = decode_rule(json.parse("\{\"key\":\" \",\"command\":\"chat.new\"\}")?, "")
+    assert message_of(empty) == "Expected a value with a length of at least 1, got \"\"\n  at [\"key\"]"
+    const bad = decode_rule(json.parse("\{\"key\":\"x\",\"command\":\"nope\"\}")?, "")
+    assert message_of(bad).ends_with("got \"nope\"\n  at [\"command\"]\nExpected a value matching ^(script\\.)([\\s\\S]*?)(\\.run)$, got \"nope\"\n  at [\"command\"]")
+}
+
+test "loading reports bad entries and keeps the rest" {
+    const l = load("[\n // c\n \{\"key\":\"mod+k\",\"command\":\"chat.new\"\},\n \{\"key\":\"a+b\",\"command\":\"chat.new\"\},\n 5,\n]")
+    assert l.rules.len == 1
+    assert l.issues.len() == 2
+    assert l.issues.at(0).to_json() == "\{\"kind\":\"keybindings.invalid-entry\",\"message\":\"SchemaError: Invalid keybinding rule\",\"index\":1\}"
+    assert l.issues.at(1).get("message").as_text() == Some("SchemaError: Expected object, got 5".copy())
+    const bad = load("\{\}")
+    assert bad.issues.at(0).get("message").as_text() == Some("expected JSON array (SchemaError: Expected array, got \{\})".copy())
+}
+
+test "upsert, remove and the startup sync" {
+    const base = [rule("mod+k", "chat.new")]
+    const up = upsert(base, rule_when("mod+shift+k", "chat.new", "x"), Some(rule("mod+k", "chat.new")))
+    assert up.len == 1 && up[0].key == "mod+shift+k"
+    assert remove(up, rule_when("mod+shift+k", "chat.new", "x")).len == 0
+    const synced = sync_defaults(defaults())
+    assert synced == None
+    const stale = sync_defaults([rule_when("mod+p", "quickSearch.open", "!terminalFocus")]) ?? panic("no sync")
+    assert stale[0].when == Some("!terminalFocus || macPlatform".copy())
+    assert stale.len == 58
+}

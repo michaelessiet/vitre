@@ -1,0 +1,127 @@
+//! Effect Schema's way of describing what is wrong with a value, which the Node server's
+//! answers carry (a payload it cannot decode, an entry of `keybindings.json` it skips), and
+//! the lenient JSON its settings files may be written in.
+import json
+
+/// A value as Effect's messages show it: text quoted, the rest as JSON.
+pub fn show(v: json.Value): String {
+    return v.to_json()
+}
+
+/// `message`, then where in the value it is, as `at ["patch"]["key"]`.
+pub fn at(message: str, path: str): String {
+    if path.len == 0 {
+        return message.copy()
+    }
+    return "{message}\n  at {path}"
+}
+
+/// The path of a field.
+pub fn key(path: str, name: str): String {
+    return "{path}[{json.text(name).to_json()}]"
+}
+
+/// The path of an element.
+pub fn index(path: str, i: i64): String {
+    return "{path}[{i}]"
+}
+
+/// `trimIssueMessage` in `apps/server/src/keybindings.ts`.
+pub fn trimmed_message(message: str): String {
+    const t = message.trim()
+    if t.len == 0 {
+        return "Invalid keybindings configuration.".copy()
+    }
+    return t.copy()
+}
+
+/// Copies `text` from `i` through the end of the string literal that starts there; the
+/// index after it.
+fn copy_string(text: str, i: i64, mut out: String): i64 {
+    var j = i + 1
+    while j < text.len {
+        if text[j] == 92 {
+            j += 2
+            continue
+        }
+        if text[j] == 34 {
+            j += 1
+            break
+        }
+        j += 1
+    }
+    if j > text.len {
+        j = text.len
+    }
+    out.push(text[i..j])
+    return j
+}
+
+/// `parseLenientJsonGetter` in `packages/shared/src/schemaJson.ts`: `//` and `/* */`
+/// comments outside strings go, then a comma before `}` or `]` (anywhere, as its pattern
+/// does), then the text is read as JSON.
+pub fn parse_lenient(text: str): Result<json.Value> {
+    var a = String.new()
+    var i = 0
+    while i < text.len {
+        const c = text[i]
+        if c == 34 {
+            i = copy_string(text, i, mut a)
+        } else if c == 47 && i + 1 < text.len && text[i + 1] == 47 {
+            while i < text.len && text[i] != 10 {
+                i += 1
+            }
+        } else {
+            a.push(text[i..i + 1])
+            i += 1
+        }
+    }
+    var b = String.new()
+    i = 0
+    while i < a.len {
+        const c = a[i]
+        if c == 34 {
+            i = copy_string(a, i, mut b)
+        } else if c == 47 && i + 1 < a.len && a[i + 1] == 42 {
+            const rest = a[i + 2..a.len]
+            if const end = rest.find("*/") {
+                i = i + 2 + end + 2
+            } else {
+                b.push(a[i..i + 1])
+                i += 1
+            }
+        } else {
+            b.push(a[i..i + 1])
+            i += 1
+        }
+    }
+    var out = String.new()
+    i = 0
+    while i < b.len {
+        if b[i] == 44 {
+            var j = i + 1
+            while j < b.len && (b[j] == 32 || b[j] == 9 || b[j] == 10 || b[j] == 13 || b[j] == 11 || b[j] == 12) {
+                j += 1
+            }
+            if j < b.len && (b[j] == 125 || b[j] == 93) {
+                i += 1
+                continue
+            }
+        }
+        out.push(b[i..i + 1])
+        i += 1
+    }
+    return json.parse(out)
+}
+
+test "lenient JSON drops comments and trailing commas" {
+    const v = parse_lenient("\{\n // a comment\n \"a\": \"x // not a comment\", /* gone */\n \"b\": [1, 2,],\n\}")?
+    assert v.to_json() == "\{\"a\":\"x // not a comment\",\"b\":[1,2]\}"
+}
+
+test "paths and values as Effect shows them" {
+    assert at("Missing key", key(key("", "patch"), "a b")) == "Missing key\n  at [\"patch\"][\"a b\"]"
+    assert show(json.text("x")) == "\"x\""
+    assert show(json.object()) == "\{\}"
+    assert trimmed_message("  ") == "Invalid keybindings configuration."
+}

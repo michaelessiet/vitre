@@ -13,6 +13,8 @@ pub struct Routes {
     to_client: Map<String, String> = Map<String, String>.new()
     /// The app's id to the upstream id.
     to_upstream: Map<String, String> = Map<String, String>.new()
+    /// Upstream ids of the gateway's own requests (`rpc/link.uni`).
+    internal: Set<String> = Set<String>.new()
 
     /// A new upstream id for a request the app sent with `client_id`.
     pub fn open(mut self, client_id: str): String {
@@ -44,22 +46,53 @@ pub struct Routes {
         return client
     }
 
+    /// A new upstream id for a request the gateway makes itself.
+    pub fn open_internal(mut self): String {
+        const id = "{self.next_id}"
+        self.next_id += 1
+        _ = self.internal.insert(id.copy())
+        return id
+    }
+
+    /// Whether an upstream id is one of the gateway's own requests.
+    pub fn is_internal(self, upstream_id: str): bool {
+        return self.internal.contains(upstream_id)
+    }
+
+    /// Forgets one of the gateway's own requests.
+    pub fn close_internal(mut self, upstream_id: str) {
+        _ = self.internal.remove(upstream_id)
+    }
+
     /// How many forwarded requests are open.
     pub fn open_count(self): i64 {
         return self.to_client.len
     }
 }
 
-/// A frame from the child, as the app should get it: request ids mapped back, finished
-/// requests forgotten. `None` when nothing in it is for the app, as a `Pong` (the gateway
-/// answers the app's pings itself) or an answer to a request the app did not make.
-pub fn to_client(mut routes: Routes, frame: str): Result<String?> {
+/// A message from the child for one of the gateway's own requests.
+pub struct Internal {
+    pub id: String
+    pub message: String
+    pub exit: bool
+}
+
+/// A frame from the child, split: what the app should get (request ids mapped back, finished
+/// requests forgotten), or `None` when nothing in it is for the app, as a `Pong` (the gateway
+/// answers the app's pings itself) or an answer to a request the app did not make; and the
+/// messages for the gateway's own requests.
+pub fn split(mut routes: Routes, frame: str): Result<(String?, List<Internal>)> {
     const ms = envelope.messages(frame)?
     var out: List<String> = []
+    var internal: List<Internal> = []
     for m in ms {
         const tag = m.tag(frame)
         if tag == "Chunk" || tag == "Exit" {
             const up = m.text(frame, "requestId") ?? continue
+            if routes.is_internal(up) {
+                internal.push(Internal { id: up.copy(), message: frame[m.span.start..m.span.end].copy(), exit: tag == "Exit" })
+                continue
+            }
             const client = if tag == "Exit" { routes.close(up) } else { routes.client_of(up) }
             if const id = client {
                 out.push(m.with_field(frame, "requestId", envelope.quote(id)))
@@ -69,12 +102,18 @@ pub fn to_client(mut routes: Routes, frame: str): Result<String?> {
         }
     }
     if out.len == 0 {
-        return Ok(None)
+        return (None, internal)
     }
     if out.len == 1 {
-        return out.pop()
+        return (out.pop(), internal)
     }
-    return Some("[{out.join(",")}]")
+    return (Some("[{out.join(",")}]"), internal)
+}
+
+/// The part of a frame from the child that the app should get (`split`).
+pub fn to_client(mut routes: Routes, frame: str): Result<String?> {
+    const (client, _) = split(mut routes, frame)?
+    return client
 }
 
 test "ids are mapped both ways and forgotten at the end" {
@@ -107,4 +146,17 @@ test "connection-level messages pass, pongs do not" {
     assert to_client(mut r, "\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")? == Some("\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")
     const a = r.open("7")
     assert to_client(mut r, "[\{\"_tag\":\"Pong\"\},\{\"_tag\":\"Chunk\",\"requestId\":\"{a}\",\"values\":[]\}]")? == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[]\}")
+}
+
+test "answers to the gateway's own requests are kept apart" {
+    var r = Routes {}
+    const app = r.open("5")
+    const mine = r.open_internal()
+    assert mine != app && r.is_internal(mine) && !r.is_internal(app)
+    const frame = "[\{\"_tag\":\"Chunk\",\"requestId\":\"{mine}\",\"values\":[1]\},\{\"_tag\":\"Chunk\",\"requestId\":\"{app}\",\"values\":[2]\}]"
+    const (client, internal) = split(mut r, frame)?
+    assert client == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"5\",\"values\":[2]\}".copy())
+    assert internal.len == 1 && internal[0].id == mine && !internal[0].exit
+    r.close_internal(mine)
+    assert !r.is_internal(mine)
 }

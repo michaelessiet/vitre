@@ -47,22 +47,55 @@ upstream proxy; HTTP forwarding for every other route; the Node child's lifecycl
 - Std work done for it (uni-lang branch `vitre-std`): `http.listen(port, config, host)`,
   `Router.websocket_with_request`, and a compiler fix for `module.CONSTANT.method()`.
 
-## Slice 2: settings and config
+## Slice 2: settings and config (done)
 
 `server.getConfig`, `server.getSettings`, `server.updateSettings`, `server.upsertKeybinding`,
-`server.removeKeybinding`, `subscribeServerConfig*`, `shell.openInEditor`,
-`server.getTraceDiagnostics`, `server.getProcessDiagnostics`,
-`server.getProcessResourceHistory`, `server.signalProcess`.
+`server.removeKeybinding`, `subscribeServerConfig*`.
 
-`settings.json` and `keybindings.json` with their defaults, validation and atomic writes;
-the editors on this machine (`availableEditors`); the config stream, which pushes changes made
-by hand to either file. Provider statuses in `getConfig` and the config stream come from Node
-(an upstream request from the gateway) until slice 6.
+`settings.json` and `keybindings.json` with their defaults, validation and atomic writes, and
+the config stream, which pushes changes made by hand to either file
+(`apps/server-uni/config/`).
 
-Std gaps: **file watching** (FSEvents on macOS, inotify on Linux) with debouncing, which Uni
-has no module for; a way to list every environment variable (`os.env` reads one by name), for
-the login-shell `PATH` hydration Node does at startup; reading the process table (`ps`) is
-enough for the diagnostics.
+- Std work done for it (uni-lang branch `vitre-std2`): an experimental **`watch`** module:
+  recursive folder, single folder and single file watching, created, modified, removed and
+  renamed events with paths, batches coalesced after a quiet period, `Rescan` when changes
+  were lost, `receive` and `receive_blocking`, `close`. inotify on Linux, waited on by the
+  event loop through an epoll descriptor; FSEvents on macOS, on a dispatch queue that hands
+  records to the loop through a pipe.
+- Checked by `spike_config` in `apps/server-uni/scripts/integration.sh`: the same calls made
+  to Node alone and to the gateway, from the same files, give the same answers and leave the
+  same files and secrets; edits by hand reach a subscriber, one chunk per Ack.
+
+Decisions:
+
+- **The gateway owns the two files.** Node writes them only from the methods that now run in
+  the gateway, so the gateway is their only writer, with one lock over its cache and its
+  writes. Node keeps its own copy, which follows the files through its own watcher (the
+  gateway's writes are, to Node, edits by hand). The default keybindings are synced by the
+  gateway before the Node child starts, so Node's own startup sync finds nothing to write.
+  Provider secrets (`userdata/secrets/provider-env-*.bin`) are written by the gateway and read
+  by both.
+- **What `getConfig` still takes from Node.** Provider statuses, available editors, the
+  environment and auth descriptors, `cwd` and observability come from Node's own
+  `server.getConfig`, asked over the connection's upstream socket under an id of the
+  gateway's (`rpc/link.uni`); the gateway puts its settings, keybindings and issues into that
+  answer, in Node's key order. Moving the editors needs `shell.openInEditor` and the
+  environment listing below; the providers move in slice 6.
+- **The config stream** is the gateway's: it subscribes to Node's stream for provider
+  statuses and plan limits (acknowledging each chunk at once and dropping Node's own settings
+  and keybindings events), puts its own settings and keybindings into Node's snapshot, adds
+  its store's changes, and paces the app by its Acks. An Interrupt goes on to Node, whose
+  interrupted `Exit` ends the stream.
+- **Error texts.** Payload defects carry Effect's messages for the checks the contracts use;
+  a `normalize` failure's cause is `{ message }` where Node serializes the whole
+  `SchemaError`, and the text for a `keybindings.json` that is not JSON is the Uni reader's.
+
+Left for a later slice (2b): `shell.openInEditor` and the editors on this machine
+(`availableEditors`), `server.getTraceDiagnostics`, `server.getProcessDiagnostics`,
+`server.getProcessResourceHistory` and `server.signalProcess`. Std gaps for them: a way to
+list every environment variable (`os.env` reads one by name), for the login-shell `PATH`
+hydration Node does at startup; reading the process table (`ps`) is enough for the
+diagnostics.
 
 ## Slice 3: workspace
 
@@ -75,7 +108,7 @@ Projects and their roots, the filesystem tree, reading and writing files, conten
 through the bundled `rg` (its JSON output), fuzzy file search, workspace change events, and
 signed asset URLs.
 
-Std gaps: **file watching** (as above, per workspace, with ignore rules); a **fuzzy file
+Std gaps: ignore rules on top of `watch` (per workspace); a **fuzzy file
 index** (Node uses `@ff-labs/fff-node`): a scorer in the fzf style and a walker that honours
 `.gitignore`, since `path.walk` does not; streaming HTTP responses of bytes for large assets
 (`http.stream` takes a channel of text, and forwarding holds bodies whole).
@@ -171,13 +204,13 @@ that use them.
 
 | Gap                                                                                | Needed by |
 | ---------------------------------------------------------------------------------- | --------- |
-| File watching (FSEvents, inotify)                                                  | 2, 3      |
+| File watching (FSEvents, inotify): done in slice 2 (`watch`); ignore rules for 3   | 2, 3      |
 | PTY, and async reads of a raw file descriptor                                      | 5         |
 | Fuzzy file index; `.gitignore`-aware walking                                       | 3         |
 | Unified-diff parser                                                                | 4, 6      |
 | Child processes in a new process group or session                                  | 4, 5, 6   |
 | Streaming HTTP bodies: byte responses on the server, response bodies on the client | 3, 6      |
 | Generated contract types and decoders from `contracts.gen.json`                    | 2 to 7    |
-| Listing the environment                                                            | 2         |
+| Listing the environment                                                            | 2b        |
 | The remote address of an HTTP request (sessions record the client's address)       | auth      |
 | Async code in `test` blocks (today: check programs under `apps/server-uni/checks`) | all       |

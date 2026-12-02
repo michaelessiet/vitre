@@ -1,0 +1,496 @@
+//! The settings and keybindings files, owned by the gateway: it reads them, keeps them in
+//! memory, writes them atomically, follows edits made by hand, and tells the config streams
+//! (`subscribeServerConfig`) what changed. It behaves as the Node server's
+//! `ServerSettingsService` and `Keybindings` do (`apps/server/src/serverSettings.ts`,
+//! `keybindings.ts`).
+//!
+//! The Node child reads the same files and keeps its own copy, which follows them through its
+//! own watcher; since the gateway answers every method that writes them, the gateway is their
+//! only writer (docs/uni-sidecar.md, slice 2).
+//!
+//! Everything here may wait on files, so async code calls it with `spawn`. One lock covers the
+//! cached state and the writes, as Node's semaphores do, and the changes reach the streams in
+//! the order they were made.
+import boot.secrets
+import config.keybindings
+import config.keybindings.{Rule}
+import config.settings
+import crypto
+import encoding
+import file
+import fs
+import json
+import path
+import watch
+
+/// An answer: the method's value, or the typed error Node would fail with.
+pub enum Reply {
+    Value(value: json.Value)
+    Failure(error: json.Value)
+}
+
+/// `KeybindingsConfigParseError`, as it is sent.
+pub fn keybindings_error(config_path: str, detail: str, cause: str): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("KeybindingsConfigParseError"))
+    e.set("configPath", json.text(config_path))
+    e.set("detail", json.text(detail))
+    var c = json.object()
+    c.set("message", json.text(cause))
+    e.set("cause", c)
+    return e
+}
+
+/// Writes a file as `writeFileStringAtomically` does: into a new folder beside it, then
+/// renamed over it.
+@blocking
+pub fn write_atomically(target: str, contents: str): Result<void> {
+    const dir = path.dir(target)
+    fs.create_dir(dir)?
+    const tmp_dir = path.join(dir, "{path.base(target)}.{encoding.hex(crypto.random_bytes(6))}")
+    fs.create_dir(tmp_dir)?
+    const tmp = path.join(tmp_dir, "contents.tmp")
+    const written = write_and_rename(tmp, target, contents)
+    _ = file.remove_all(tmp_dir)
+    return written
+}
+
+@blocking
+fn write_and_rename(tmp: str, target: str, contents: str): Result<void> {
+    fs.write_text(tmp, contents)?
+    fs.rename(tmp, target)?
+}
+
+/// What the lock covers.
+struct State {
+    settings_path: String
+    keybindings_path: String
+    secrets_dir: String
+    /// The settings as last read or written: decoded, sensitive values redacted
+    /// (`settingsCache`).
+    settings: json.Value? = None
+    /// `{ keybindings, issues }` as last read or written (`resolvedConfigCache`).
+    keybindings: json.Value? = None
+    /// One channel per config stream, given each change as the JSON of its event.
+    subscribers: List<Channel<String>> = []
+
+    fn settings_failure(self, operation: str, cause: str): Reply {
+        return Reply.Failure(settings.error_value(self.settings_path, operation, None, None, cause))
+    }
+
+    fn keybindings_failure(self, detail: str, cause: str): Reply {
+        return Reply.Failure(keybindings_error(self.keybindings_path, detail, cause))
+    }
+
+    /// `loadSettingsFromDisk`: the defaults for a file that is missing or not valid.
+    @blocking
+    fn read_settings(self): Reply {
+        if !fs.exists(self.settings_path) {
+            return Reply.Value(settings.defaults())
+        }
+        const text = match fs.read_text(self.settings_path) {
+            Ok(t) => t,
+            Err(e) => return self.settings_failure("read-file", e.message),
+        }
+        if const s = settings.from_file(text) {
+            return Reply.Value(s)
+        }
+        eprint("[uni-gateway] failed to parse {self.settings_path}, using defaults")
+        return Reply.Value(settings.defaults())
+    }
+
+    @blocking
+    fn cached_settings(mut self): Reply {
+        if const s = self.settings {
+            return Reply.Value(s.copy())
+        }
+        match self.read_settings() {
+            Value(s) => {
+                self.settings = Some(s.copy())
+                return Reply.Value(s)
+            }
+            Failure(e) => return Reply.Failure(e),
+        }
+    }
+
+    /// The settings with the secrets read back, the text generation model resolved, and
+    /// sensitive values redacted for the app.
+    @blocking
+    fn for_client(self, s: json.Value): Reply {
+        const store = secrets.SecretStore { dir: self.secrets_dir.copy() }
+        var values = Map<String, String>.new()
+        for name in settings.needed_secrets(s) {
+            match store.get(name) {
+                Ok(Some(bytes)) => values[name.copy()] = String.from_utf8_lossy(bytes),
+                Ok(None) => {}
+                Err(e) => return self.settings_failure("read-secret", e.message),
+            }
+        }
+        return Reply.Value(settings.redact(settings.resolve_text_generation(settings.materialize(s, values))))
+    }
+
+    @blocking
+    fn client_settings(mut self): Reply {
+        return match self.cached_settings() {
+            Value(s) => self.for_client(s),
+            Failure(e) => Reply.Failure(e),
+        }
+    }
+
+    /// `updateSettings`: the patch applied, the secrets kept apart, the result checked and
+    /// written, then every stream told.
+    @blocking
+    fn update_settings(mut self, patch: json.Value): Reply {
+        const current = match self.cached_settings() {
+            Value(s) => s,
+            Failure(e) => return Reply.Failure(e),
+        }
+        const (ops, persisted) = settings.persist_secrets(current, settings.apply_patch(current, patch))
+        const store = secrets.SecretStore { dir: self.secrets_dir.copy() }
+        for op in ops {
+            match op {
+                Set(name, value, instance, variable) => {
+                    if const e = store.set(name, value.bytes().to_list()).err() {
+                        return Reply.Failure(settings.error_value(self.settings_path, "write-secret", Some(instance.copy()), Some(variable.copy()), e.message))
+                    }
+                }
+                Remove(name, instance, variable, stale) => {
+                    if const e = store.remove(name).err() {
+                        return Reply.Failure(settings.error_value(self.settings_path, if stale { "remove-stale-secret" } else { "remove-secret" }, Some(instance.copy()), Some(variable.copy()), e.message))
+                    }
+                }
+            }
+        }
+        const next = match settings.decode(persisted) {
+            Ok(n) => n,
+            Err(e) => return Reply.Failure(settings.error_value("<memory>", "normalize", None, None, e.message)),
+        }
+        if const e = write_atomically(self.settings_path, settings.encode_file(next)).err() {
+            return self.settings_failure("write-file", e.message)
+        }
+        self.settings = Some(next.copy())
+        self.emit_settings(next)
+        return self.for_client(next)
+    }
+
+    @blocking
+    fn emit_settings(mut self, s: json.Value) {
+        match self.for_client(s) {
+            Value(v) => {
+                var payload = json.object()
+                payload.set("settings", v)
+                self.broadcast("settingsUpdated", payload)
+            }
+            // As Node, a secret that cannot be read does not hold the event back.
+            Failure(_) => {
+                var payload = json.object()
+                payload.set("settings", settings.redact(settings.resolve_text_generation(s)))
+                self.broadcast("settingsUpdated", payload)
+            }
+        }
+    }
+
+    /// The file changed on disk: read it again and tell the streams (`revalidateAndEmit`).
+    @blocking
+    fn reload_settings(mut self) {
+        self.settings = None
+        match self.cached_settings() {
+            Value(s) => self.emit_settings(s),
+            Failure(e) => eprint("[uni-gateway] cannot read {self.settings_path}: {e}"),
+        }
+    }
+
+    /// `loadConfigStateFromDisk`.
+    @blocking
+    fn read_keybindings(self): Reply {
+        var loaded = keybindings.Loaded {}
+        if fs.exists(self.keybindings_path) {
+            const text = match fs.read_text(self.keybindings_path) {
+                Ok(t) => t,
+                Err(e) => return self.keybindings_failure("failed to read keybindings config", e.message),
+            }
+            loaded = keybindings.load(text)
+        }
+        var state = json.object()
+        state.set("keybindings", keybindings.resolve(loaded.rules))
+        state.set("issues", loaded.issues.copy())
+        return Reply.Value(state)
+    }
+
+    @blocking
+    fn cached_keybindings(mut self): Reply {
+        if const k = self.keybindings {
+            return Reply.Value(k.copy())
+        }
+        match self.read_keybindings() {
+            Value(k) => {
+                self.keybindings = Some(k.copy())
+                return Reply.Value(k)
+            }
+            Failure(e) => return Reply.Failure(e),
+        }
+    }
+
+    /// `loadWritableCustomKeybindingsConfig`: the file's valid rules, or the error for a file
+    /// that is not a JSON array.
+    @blocking
+    fn writable_rules(self): Result<List<Rule>> {
+        if !fs.exists(self.keybindings_path) {
+            return []
+        }
+        const text = fs.read_text(self.keybindings_path)?
+        const items = keybindings.entries(text)?
+        var out: List<Rule> = []
+        for item in items {
+            if const r = keybindings.decode_rule(item, "").ok() {
+                if keybindings.compile(r) != None {
+                    out.push(r)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Writes the rules, keeps their keymap and tells the streams; the method's answer.
+    @blocking
+    fn write_rules(mut self, rules: [Rule]): Reply {
+        if const e = write_atomically(self.keybindings_path, keybindings.encode(rules)).err() {
+            return self.keybindings_failure("failed to write keybindings config", e.message)
+        }
+        var state = json.object()
+        state.set("keybindings", keybindings.resolve(rules))
+        state.set("issues", json.array())
+        self.keybindings = Some(state.copy())
+        self.broadcast("keybindingsUpdated", state.copy())
+        return Reply.Value(state)
+    }
+
+    @blocking
+    fn upsert(mut self, r: Rule, replace: Rule?): Reply {
+        const current = match self.writable_rules() {
+            Ok(c) => c,
+            Err(e) => return self.keybindings_failure(if e.message.starts_with("SchemaError") || e.message.starts_with("invalid JSON") { "expected JSON array" } else { "failed to read keybindings config" }, e.message),
+        }
+        return self.write_rules(keybindings.upsert(current, r, replace))
+    }
+
+    @blocking
+    fn remove(mut self, r: Rule): Reply {
+        const current = match self.writable_rules() {
+            Ok(c) => c,
+            Err(e) => return self.keybindings_failure(if e.message.starts_with("SchemaError") || e.message.starts_with("invalid JSON") { "expected JSON array" } else { "failed to read keybindings config" }, e.message),
+        }
+        return self.write_rules(keybindings.remove(current, r))
+    }
+
+    @blocking
+    fn reload_keybindings(mut self) {
+        self.keybindings = None
+        match self.cached_keybindings() {
+            Value(k) => self.broadcast("keybindingsUpdated", k),
+            Failure(e) => eprint("[uni-gateway] cannot read {self.keybindings_path}: {e}"),
+        }
+    }
+
+    /// `syncDefaultKeybindingsOnStartup`.
+    @blocking
+    fn sync_keybindings(mut self): Result<void> {
+        if !fs.exists(self.keybindings_path) {
+            write_atomically(self.keybindings_path, keybindings.encode(keybindings.defaults()))?
+            self.keybindings = None
+            return
+        }
+        const loaded = keybindings.load(fs.read_text(self.keybindings_path)?)
+        if loaded.issues.len() > 0 {
+            eprint("[uni-gateway] skipping the startup sync of default keybindings: the file has issues")
+        } else if const next = keybindings.sync_defaults(loaded.rules) {
+            write_atomically(self.keybindings_path, keybindings.encode(next))?
+        }
+        self.keybindings = None
+    }
+
+    /// Sends a config stream event of `kind` to every stream still open.
+    fn broadcast(mut self, kind: str, own payload: json.Value) {
+        var event = json.object()
+        event.set("version", json.int(1))
+        event.set("type", json.text(kind))
+        event.set("payload", payload)
+        const text = event.to_json()
+        self.subscribers.retain((ch) => !ch.is_closed())
+        for ch in self.subscribers {
+            ch.send(text.copy())
+        }
+    }
+}
+
+/// The store: a handle that tasks and threads share.
+pub struct Store {
+    state: Mutex<State>
+    pub settings_path: String
+    pub keybindings_path: String
+    /// The folder of both files, which is watched.
+    pub dir: String
+
+    /// `server.getSettings`: the settings as the app sees them.
+    @blocking
+    pub fn client_settings(self): Reply {
+        return self.state.lock().client_settings()
+    }
+
+    /// `server.updateSettings`, with a patch already decoded.
+    @blocking
+    pub fn update_settings(self, patch: json.Value): Reply {
+        return self.state.lock().update_settings(patch)
+    }
+
+    /// `{ keybindings, issues }`, as `server.getConfig` and the stream's snapshot have them.
+    @blocking
+    pub fn keybindings_state(self): Reply {
+        return self.state.lock().cached_keybindings()
+    }
+
+    /// `server.upsertKeybinding`.
+    @blocking
+    pub fn upsert_keybinding(self, r: Rule, replace: Rule?): Reply {
+        return self.state.lock().upsert(r, replace)
+    }
+
+    /// `server.removeKeybinding`.
+    @blocking
+    pub fn remove_keybinding(self, r: Rule): Reply {
+        return self.state.lock().remove(r)
+    }
+
+    /// Adds the default keybindings the file lacks, before the Node child starts, so that its
+    /// own startup sync finds nothing to write.
+    @blocking
+    pub fn sync_keybindings(self): Result<void> {
+        return self.state.lock().sync_keybindings()
+    }
+
+    @blocking
+    pub fn reload_settings(self) {
+        self.state.lock().reload_settings()
+    }
+
+    @blocking
+    pub fn reload_keybindings(self) {
+        self.state.lock().reload_keybindings()
+    }
+
+    /// A channel that gets every change from now on, as the JSON of its stream event. Closing
+    /// it unsubscribes.
+    pub fn subscribe(self): Channel<String> {
+        const ch = Channel<String>.new()
+        self.state.lock().subscribers.push(ch)
+        return ch
+    }
+}
+
+/// The store for the files in `state_dir` (`userdata`), with the secrets in `secrets_dir`.
+pub fn new(state_dir: str, secrets_dir: str): Store {
+    const s = path.join(state_dir, "settings.json")
+    const k = path.join(state_dir, "keybindings.json")
+    return Store {
+        state: Mutex.new(State { settings_path: s.copy(), keybindings_path: k.copy(), secrets_dir: secrets_dir.copy() }),
+        settings_path: s,
+        keybindings_path: k,
+        dir: state_dir.copy(),
+    }
+}
+
+/// Follows edits to either file made by anything else (an editor, a script, the Node child),
+/// as Node's watchers do: changes are taken once none has come for 100 ms, and the file is
+/// read again and every stream told. Runs until the program ends.
+pub async fn follow(store: Store) {
+    const dir = store.dir.copy()
+    const w = match await spawn(() => watch.open(dir, recursive: false, debounce_ms: 100)) {
+        Ok(w) => w,
+        Err(e) => {
+            eprint("[uni-gateway] cannot watch {store.dir}: {e.message}")
+            return
+        }
+    }
+    const settings_name = path.base(store.settings_path).copy()
+    const keybindings_name = path.base(store.keybindings_path).copy()
+    while true {
+        const batch = match await w.receive() {
+            Ok(b) => b,
+            Err(e) => {
+                eprint("[uni-gateway] stopped watching {store.dir}: {e.message}")
+                return
+            }
+        }
+        var settings_changed = false
+        var keybindings_changed = false
+        for e in batch {
+            const name = path.base(e.path)
+            const old = if const f = e.from { path.base(f).copy() } else { String.new() }
+            settings_changed = settings_changed || name == settings_name || old == settings_name || e.kind == watch.Kind.Rescan
+            keybindings_changed = keybindings_changed || name == keybindings_name || old == keybindings_name || e.kind == watch.Kind.Rescan
+        }
+        if settings_changed {
+            const s = store.copy()
+            await spawn(() => s.reload_settings())
+        }
+        if keybindings_changed {
+            const s = store.copy()
+            await spawn(() => s.reload_keybindings())
+        }
+    }
+}
+
+fn value_of(r: Reply): json.Value {
+    return match r {
+        Value(v) => v.copy(),
+        Failure(e) => panic("failed: {e}"),
+    }
+}
+
+test "settings are written sparse and read back, with secrets apart" {
+    const dir = file.temp_dir()?
+    defer file.remove_all(dir) ?? print("could not remove {dir}")
+    const store = new(dir, path.join(dir, "secrets"))
+    fs.create_dir(path.join(dir, "secrets"))?
+    const ch = store.subscribe()
+    assert value_of(store.client_settings()).to_json() == settings.defaults().to_json()
+    const patch = settings.decode_payload(json.parse("\{\"patch\":\{\"enableAssistantStreaming\":false,\"providerInstances\":\{\"p\":\{\"driver\":\"codex\",\"environment\":[\{\"name\":\"K\",\"value\":\"s3\",\"sensitive\":true\}]\}\}\}\}")?)?
+    const answer = value_of(store.update_settings(patch))
+    assert answer.get("enableAssistantStreaming").as_bool() == Some(false)
+    assert answer.get("providerInstances").get("p").get("environment").at(0).to_json() == "\{\"name\":\"K\",\"value\":\"\",\"sensitive\":true,\"valueRedacted\":true\}"
+    const text = fs.read_text(store.settings_path)?
+    assert text.starts_with("\{\n  \"enableAssistantStreaming\": false,\n  \"providerInstances\"")
+    assert !text.contains("s3")
+    assert fs.read_text(path.join(dir, "secrets/{settings.secret_name("p", "K")}.bin"))? == "s3"
+    const event = ch.try_receive() ?? panic("no event")
+    assert event.starts_with("\{\"version\":1,\"type\":\"settingsUpdated\",\"payload\":\{\"settings\":\{\"enableAssistantStreaming\":false")
+    // Edited by hand: invalid, so the defaults.
+    fs.write_text(store.settings_path, "\{\"autoCompactThresholdTokens\": 5\}")?
+    store.reload_settings()
+    assert (ch.try_receive() ?? panic("no event")).contains("\"enableAssistantStreaming\":true")
+    ch.close()
+}
+
+test "keybindings are synced, upserted and removed as Node does" {
+    const dir = file.temp_dir()?
+    defer file.remove_all(dir) ?? print("could not remove {dir}")
+    const store = new(dir, path.join(dir, "secrets"))
+    store.sync_keybindings()?
+    assert fs.read_text(store.keybindings_path)? == keybindings.encode(keybindings.defaults())
+    const r = keybindings.decode_rule(json.parse("\{\"key\":\"mod+k\",\"command\":\"chat.new\"\}")?, "")?
+    const up = value_of(store.upsert_keybinding(r, None))
+    assert up.get("issues").len() == 0
+    assert up.get("keybindings").len() == 59
+    const removed = value_of(store.remove_keybinding(r))
+    assert removed.get("keybindings").len() == 58
+    fs.write_text(store.keybindings_path, "\{\}")?
+    match store.upsert_keybinding(r, None) {
+        Value(_) => panic("upserted into a file that is not an array"),
+        Failure(e) => {
+            assert e.get("detail").as_text() == Some("expected JSON array".copy())
+        }
+    }
+    store.reload_keybindings()
+    const state = value_of(store.keybindings_state())
+    assert state.get("issues").at(0).get("kind").as_text() == Some("keybindings.malformed-config".copy())
+}

@@ -21,6 +21,7 @@ import auth.sessions
 import boot.bootstrap
 import boot.bootstrap.{Paths}
 import boot.secrets
+import config.store
 import fs
 import http
 import io
@@ -32,23 +33,28 @@ import time
 import web.environment
 import web.routes
 
-/// What setting up the home folder gives: the signing key and the descriptor's JSON.
+/// What setting up the home folder gives: the signing key, the descriptor's JSON and the
+/// settings store.
 struct Prepared {
     secret: List<u8>
     descriptor: String
+    config: store.Store
 }
 
 /// The folders, the signing key and the environment id, made before the Node child starts,
-/// as Node would make them, so that both read the same ones.
+/// as Node would make them, so that both read the same ones; and the keybindings file synced
+/// with the defaults, which leaves Node's own startup sync nothing to write.
 @blocking
 fn prepare(paths: Paths, cwd: str, desktop: bool): Result<Prepared> {
     bootstrap.ensure_dirs(paths)?
-    const store = secrets.open(paths.secrets_dir)?
-    const secret = store.get_or_create_random(secrets.SIGNING_SECRET_NAME, 32)?
+    const secret_store = secrets.open(paths.secrets_dir)?
+    const secret = secret_store.get_or_create_random(secrets.SIGNING_SECRET_NAME, 32)?
     const id = environment.environment_id(paths.environment_id_path)?
     const (os, arch) = environment.platform()
     const label = environment.label(os, cwd)
-    return Prepared { secret: secret, descriptor: environment.descriptor(id, label, os, arch, desktop) }
+    const config = store.new(paths.state_dir, paths.secrets_dir)
+    config.sync_keybindings()?
+    return Prepared { secret: secret, descriptor: environment.descriptor(id, label, os, arch, desktop), config: config }
 }
 
 /// The Node server to run as the child.
@@ -136,7 +142,10 @@ async fn main() {
         upstream: forward.upstream(port),
         descriptor: prepared.descriptor,
         trace: os.env("VITRE_GATEWAY_TRACE") == Some("1".copy()),
+        config: prepared.config.copy(),
     }
+    // Edits to settings.json and keybindings.json made by anything else reach the streams.
+    store.follow(prepared.config.copy()).detach()
     const config = http.Config { max_body: 67108864, ws_max_message: 268435456, idle_timeout_ms: 300000, shutdown_timeout_ms: 500 }
     const server = match http.listen(boot.port, config, host: boot.host) {
         Ok(s) => s,

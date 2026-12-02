@@ -4,6 +4,7 @@
 import auth.client
 import auth.service.{Auth, Failure}
 import auth.service
+import config.store.{Store}
 import crypto
 import encoding
 import http
@@ -19,6 +20,8 @@ pub struct Gateway {
     pub descriptor: String
     /// Logs where each RPC request goes (`VITRE_GATEWAY_TRACE=1`).
     pub trace: bool
+    /// The settings and keybindings files (`config/store.uni`).
+    pub config: Store
 }
 
 /// The router: native routes first, the Node child for the rest.

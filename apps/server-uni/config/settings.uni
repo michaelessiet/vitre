@@ -1,0 +1,1219 @@
+//! Server settings: `settings.json` decoded with its defaults, patches applied, the sparse
+//! form written back, and what the app is shown, exactly as `apps/server/src/serverSettings.ts`
+//! does it with the schemas of `packages/contracts/src/settings.ts`,
+//! `providerInstance.ts`, `model.ts` and `orchestration.ts`, and
+//! `packages/shared/src/serverSettings.ts`.
+//!
+//! Settings are kept as JSON in their decoded form: every field present, text trimmed, in the
+//! schema's order, which is the order Node's answers have. Nothing here touches a file; the
+//! store (`config/store.uni`) reads, writes and keeps secrets.
+import config.issues
+import encoding
+import json
+
+/// The model text generation uses until one is chosen (`DEFAULT_GIT_TEXT_GENERATION_MODEL`).
+pub const DEFAULT_TEXT_MODEL: str = "gpt-5.6-luna"
+
+/// Settings keys whose values are compared whole when the defaults are left out of the file
+/// (`ATOMIC_SETTINGS_KEYS`).
+const ATOMIC_KEYS: [str; 2] = ["automaticGitFetchInterval", "textGenerationModelSelection"]
+
+/// The legacy providers, in the schema's order.
+const PROVIDERS: [str; 5] = ["codex", "claudeAgent", "cursor", "grok", "opencode"]
+
+const BUILTIN_SERVER_IDS: [str; 4] = ["typescript", "rust", "python", "go"]
+const BUILTIN_EXTENSIONS: [str; 12] = [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".rs", ".py", ".pyi", ".go"]
+
+// ---------- fields ----------
+
+fn fail(message: str, path: str): Result<json.Value> {
+    return error(issues.at(message, path))
+}
+
+fn expect_object(v: json.Value, path: str): Result<void> {
+    match v {
+        Object(_) => return,
+        _ => return error(issues.at("Expected object, got {issues.show(v)}", path)),
+    }
+}
+
+fn boolean(v: json.Value, path: str): Result<json.Value> {
+    const b = v.as_bool() ?? return fail("Expected boolean, got {issues.show(v)}", path)
+    return json.boolean(b)
+}
+
+fn number(v: json.Value, path: str): Result<f64> {
+    return v.as_number() ?? return error(issues.at("Expected number, got {issues.show(v)}", path))
+}
+
+fn integer(v: json.Value, path: str): Result<i64> {
+    const n = number(v, path)?
+    return v.as_int() ?? return error(issues.at("Expected an integer, got {issues.show(json.number(n))}", path))
+}
+
+/// `Schema.Int.check(Schema.isBetween(...))`.
+fn int_between(v: json.Value, path: str, min: i64, max: i64): Result<json.Value> {
+    const n = integer(v, path)?
+    if n < min || n > max {
+        return fail("Expected a value between {min} and {max}, got {n}", path)
+    }
+    return json.int(n)
+}
+
+/// `NonNegativeInt`.
+fn non_negative_int(v: json.Value, path: str): Result<json.Value> {
+    const n = integer(v, path)?
+    if n < 0 {
+        return fail("Expected a value greater than or equal to 0, got {n}", path)
+    }
+    return json.int(n)
+}
+
+/// `Schema.DurationFromMillis`: a number of milliseconds, not negative.
+fn millis(v: json.Value, path: str): Result<json.Value> {
+    const n = number(v, path)?
+    if n < 0.0 {
+        return fail("Expected a value greater than or equal to 0, got {issues.show(v)}", path)
+    }
+    return json.number(n)
+}
+
+fn string(v: json.Value, path: str): Result<String> {
+    return v.as_text() ?? return error(issues.at("Expected string, got {issues.show(v)}", path))
+}
+
+/// `TrimmedString`.
+fn trimmed(v: json.Value, path: str): Result<String> {
+    return string(v, path)?.trim().copy()
+}
+
+/// `TrimmedNonEmptyString`.
+fn non_empty(v: json.Value, path: str): Result<String> {
+    const t = trimmed(v, path)?
+    if t.len == 0 {
+        return error(issues.at("Expected a value with a length of at least 1, got \"\"", path))
+    }
+    return t
+}
+
+fn letter(c: u8): bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn digit(c: u8): bool {
+    return c >= 48 && c <= 57
+}
+
+/// `^[a-zA-Z][a-zA-Z0-9_-]*$`
+fn is_slug(s: str): bool {
+    if s.len == 0 || !letter(s[0]) {
+        return false
+    }
+    for i in 1..s.len {
+        const c = s[i]
+        if !(letter(c) || digit(c) || c == 95 || c == 45) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The provider slug of `providerInstance.ts` (`ProviderInstanceId`, `ProviderDriverKind`),
+/// also the pattern of a language server id.
+fn slug(v: json.Value, path: str): Result<String> {
+    const t = non_empty(v, path)?
+    if t.len > 64 {
+        return error(issues.at("Expected a value with a length of at most 64, got {issues.show(json.text(t))}", path))
+    }
+    if !is_slug(t) {
+        return error(issues.at("Expected a string matching the RegExp ^[a-zA-Z][a-zA-Z0-9_-]*$, got {issues.show(json.text(t))}", path))
+    }
+    return t
+}
+
+/// `^[a-zA-Z_][a-zA-Z0-9_]*$`, at most 128 bytes.
+fn env_name(v: json.Value, path: str): Result<String> {
+    const t = non_empty(v, path)?
+    if t.len > 128 {
+        return error(issues.at("Expected a value with a length of at most 128, got {issues.show(json.text(t))}", path))
+    }
+    var ok = letter(t[0]) || t[0] == 95
+    for i in 1..t.len {
+        ok = ok && (letter(t[i]) || digit(t[i]) || t[i] == 95)
+    }
+    if !ok {
+        return error(issues.at("Expected a string matching the RegExp ^[a-zA-Z_][a-zA-Z0-9_]*$, got {issues.show(json.text(t))}", path))
+    }
+    return t
+}
+
+fn literal(v: json.Value, path: str, options: [str]): Result<json.Value> {
+    if const t = v.as_text() {
+        for o in options {
+            if o == t {
+                return json.text(t)
+            }
+        }
+    }
+    var shown: List<String> = []
+    for o in options {
+        shown.push(issues.show(json.text(o)))
+    }
+    return fail("Expected {shown.join(" | ")}, got {issues.show(v)}", path)
+}
+
+fn array_items(v: json.Value, path: str): Result<List<json.Value>> {
+    return match v {
+        Array(items) => items.copy(),
+        _ => error(issues.at("Expected array, got {issues.show(v)}", path)),
+    }
+}
+
+/// `Schema.Array(Schema.String)`.
+fn strings(v: json.Value, path: str): Result<json.Value> {
+    var out = json.array()
+    for i, item in array_items(v, path)? {
+        out.push(json.text(string(item, issues.index(path, i))?))
+    }
+    return out
+}
+
+/// A field: decoded when the source has it, else its default when it has one, else left out
+/// (an optional key). The decoder gets the value and the field's path.
+fn field(src: json.Value, mut out: json.Value, name: str, path: str, decode: fn(json.Value, str): Result<json.Value>, own default: json.Value?): Result<void> {
+    if src.has(name) {
+        out.set(name, decode(src.get(name), issues.key(path, name))?)
+    } else if const d = default {
+        out.set(name, d.copy())
+    }
+}
+
+fn dflt(patch: bool, own v: json.Value): json.Value? {
+    if patch {
+        return None
+    }
+    return v
+}
+
+fn dec_bool(v: json.Value, p: str): Result<json.Value> {
+    return boolean(v, p)
+}
+
+fn dec_trimmed(v: json.Value, p: str): Result<json.Value> {
+    return json.text(trimmed(v, p)?)
+}
+
+fn dec_string(v: json.Value, p: str): Result<json.Value> {
+    return json.text(string(v, p)?)
+}
+
+fn dec_non_empty(v: json.Value, p: str): Result<json.Value> {
+    return json.text(non_empty(v, p)?)
+}
+
+fn dec_strings(v: json.Value, p: str): Result<json.Value> {
+    return strings(v, p)
+}
+
+fn dec_non_negative(v: json.Value, p: str): Result<json.Value> {
+    return non_negative_int(v, p)
+}
+
+/// A binary path: trimmed, and empty means the default (`makeBinaryPathSetting`). A patch
+/// takes the trimmed text as it is.
+fn binary_path(src: json.Value, mut out: json.Value, path: str, fallback: str, patch: bool): Result<void> {
+    if src.has("binaryPath") {
+        const t = trimmed(src.get("binaryPath"), issues.key(path, "binaryPath"))?
+        out.set("binaryPath", json.text(if t.len == 0 && !patch { fallback.copy() } else { t }))
+    } else if !patch {
+        out.set("binaryPath", json.text(fallback))
+    }
+}
+
+// ---------- providers ----------
+
+fn provider(name: str, v: json.Value, path: str, patch: bool): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    field(v, mut o, "enabled", path, dec_bool, dflt(patch, json.boolean(name != "cursor")))?
+    if name == "codex" {
+        binary_path(v, mut o, path, "codex", patch)?
+        field(v, mut o, "homePath", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "shadowHomePath", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "launchArgs", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "customModels", path, dec_strings, dflt(patch, json.array()))?
+    } else if name == "claudeAgent" {
+        binary_path(v, mut o, path, "claude", patch)?
+        field(v, mut o, "homePath", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "customModels", path, dec_strings, dflt(patch, json.array()))?
+        // Untrimmed in the settings, trimmed in a patch.
+        if patch {
+            field(v, mut o, "launchArgs", path, dec_trimmed, None)?
+        } else {
+            field(v, mut o, "launchArgs", path, dec_string, Some(json.text("")))?
+        }
+    } else if name == "cursor" {
+        binary_path(v, mut o, path, "cursor-agent", patch)?
+        field(v, mut o, "apiEndpoint", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "customModels", path, dec_strings, dflt(patch, json.array()))?
+    } else if name == "grok" {
+        binary_path(v, mut o, path, "grok", patch)?
+        field(v, mut o, "customModels", path, dec_strings, dflt(patch, json.array()))?
+    } else {
+        binary_path(v, mut o, path, "opencode", patch)?
+        field(v, mut o, "serverUrl", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "serverPassword", path, dec_trimmed, dflt(patch, json.text("")))?
+        field(v, mut o, "customModels", path, dec_strings, dflt(patch, json.array()))?
+    }
+    return o
+}
+
+fn providers(v: json.Value, path: str, patch: bool): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    const all = PROVIDERS
+    for name in all {
+        if v.has(name) {
+            o.set(name, provider(name, v.get(name), issues.key(path, name), patch)?)
+        } else if !patch {
+            o.set(name, provider(name, json.object(), issues.key(path, name), false)?)
+        }
+    }
+    return o
+}
+
+// ---------- provider instances ----------
+
+fn env_variable(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    if !v.has("name") {
+        return fail("Missing key", issues.key(path, "name"))
+    }
+    o.set("name", json.text(env_name(v.get("name"), issues.key(path, "name"))?))
+    field(v, mut o, "value", path, dec_string, Some(json.text("")))?
+    field(v, mut o, "sensitive", path, dec_bool, Some(json.boolean(false)))?
+    field(v, mut o, "valueRedacted", path, dec_bool, None)?
+    return o
+}
+
+fn dec_environment(v: json.Value, path: str): Result<json.Value> {
+    var out = json.array()
+    for i, item in array_items(v, path)? {
+        out.push(env_variable(item, issues.index(path, i))?)
+    }
+    return out
+}
+
+fn dec_unknown(v: json.Value, path: str): Result<json.Value> {
+    return v.copy()
+}
+
+/// `ProviderInstanceConfig`.
+fn instance(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    if !v.has("driver") {
+        return fail("Missing key", issues.key(path, "driver"))
+    }
+    o.set("driver", json.text(slug(v.get("driver"), issues.key(path, "driver"))?))
+    field(v, mut o, "displayName", path, dec_non_empty, None)?
+    field(v, mut o, "accentColor", path, dec_non_empty, None)?
+    field(v, mut o, "environment", path, dec_environment, None)?
+    field(v, mut o, "enabled", path, dec_bool, None)?
+    field(v, mut o, "config", path, dec_unknown, None)?
+    return o
+}
+
+/// `Schema.Record(ProviderInstanceId, ProviderInstanceConfig)`: keys are trimmed slugs.
+fn instances(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    match v {
+        Object(fields) => {
+            for k, item in fields {
+                const kp = issues.key(path, k)
+                const id = slug(json.text(k), kp)?
+                o.set(id, instance(item, kp)?)
+            }
+        }
+        _ => {}
+    }
+    return o
+}
+
+// ---------- model selection ----------
+
+/// `ProviderOptionSelections`: `[{ id, value }]`, or the legacy `{ id: value }` object.
+fn option_selections(v: json.Value, path: str): Result<json.Value> {
+    match v {
+        Array(items) => {
+            var out = json.array()
+            for i, item in items {
+                const ip = issues.index(path, i)
+                expect_object(item, ip)?
+                if !item.has("id") {
+                    return fail("Missing key", issues.key(ip, "id"))
+                }
+                const id = non_empty(item.get("id"), issues.key(ip, "id"))?
+                if !item.has("value") {
+                    return fail("Missing key", issues.key(ip, "value"))
+                }
+                const raw = item.get("value")
+                var sel = json.object()
+                sel.set("id", json.text(id))
+                if const b = raw.as_bool() {
+                    sel.set("value", json.boolean(b))
+                } else {
+                    sel.set("value", json.text(non_empty(raw, issues.key(ip, "value"))?))
+                }
+                out.push(sel)
+            }
+            return out
+        }
+        Object(fields) => {
+            // `coerceLegacyOptionsObjectToArray`: text and booleans, the rest dropped.
+            var out = json.array()
+            for k, raw in fields {
+                const id = k.trim()
+                if id.len == 0 {
+                    continue
+                }
+                var sel = json.object()
+                if const t = raw.as_text() {
+                    const tt = t.trim()
+                    if tt.len > 0 {
+                        sel.set("id", json.text(id))
+                        sel.set("value", json.text(tt))
+                        out.push(sel)
+                    }
+                } else if const b = raw.as_bool() {
+                    sel.set("id", json.text(id))
+                    sel.set("value", json.boolean(b))
+                    out.push(sel)
+                }
+            }
+            return out
+        }
+        _ => return fail("Expected array, got {issues.show(v)}", path),
+    }
+}
+
+/// `ModelSelection`: `{ instanceId, model, options? }`, with the legacy `provider` read as
+/// the instance.
+fn model_selection(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    if !v.has("model") {
+        return fail("Missing key", issues.key(path, "model"))
+    }
+    var o = json.object()
+    var id = v.get("instanceId")
+    if !v.has("instanceId") {
+        if const p = v.get("provider").as_text() {
+            id = json.text(p)
+        } else {
+            return fail("Missing key", issues.key(path, "instanceId"))
+        }
+    }
+    o.set("instanceId", json.text(slug(id, issues.key(path, "instanceId"))?))
+    o.set("model", json.text(non_empty(v.get("model"), issues.key(path, "model"))?))
+    if v.has("options") {
+        o.set("options", option_selections(v.get("options"), issues.key(path, "options"))?)
+    }
+    return o
+}
+
+fn dec_model_selection(v: json.Value, p: str): Result<json.Value> {
+    return model_selection(v, p)
+}
+
+/// The patch of a model selection: every field optional.
+fn dec_model_selection_patch(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    if v.has("instanceId") {
+        o.set("instanceId", json.text(slug(v.get("instanceId"), issues.key(path, "instanceId"))?))
+    }
+    field(v, mut o, "model", path, dec_non_empty, None)?
+    if v.has("options") {
+        o.set("options", option_selections(v.get("options"), issues.key(path, "options"))?)
+    }
+    return o
+}
+
+// ---------- language servers ----------
+
+/// `LanguageServerFileExtension`: lower case with a leading dot, `^\.[a-z0-9+_-]+$`.
+fn extension(v: json.Value, path: str): Result<json.Value> {
+    const t = non_empty(v, path)?.to_lower()
+    const e = if t.starts_with(".") { t.copy() } else { ".{t}" }
+    var ok = e.len >= 2
+    for i in 1..e.len {
+        const c = e[i]
+        ok = ok && ((c >= 97 && c <= 122) || digit(c) || c == 43 || c == 95 || c == 45)
+    }
+    if !ok {
+        return fail("Expected a string matching the RegExp ^\\.[a-z0-9+_-]+$, got {issues.show(json.text(e))}", path)
+    }
+    return json.text(e)
+}
+
+fn language_server(v: json.Value, path: str): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    const required = ["serverId", "displayName", "command"]
+    for name in required {
+        if !v.has(name) {
+            return fail("Missing key", issues.key(path, name))
+        }
+        const np = issues.key(path, name)
+        o.set(name, json.text(if name == "serverId" { slug(v.get(name), np)? } else { non_empty(v.get(name), np)? }))
+    }
+    var args = json.array()
+    if v.has("args") {
+        const ap = issues.key(path, "args")
+        for i, a in array_items(v.get("args"), ap)? {
+            args.push(json.text(non_empty(a, issues.index(ap, i))?))
+        }
+    }
+    o.set("args", args)
+    const ep = issues.key(path, "extensions")
+    if !v.has("extensions") {
+        return fail("Missing key", ep)
+    }
+    var exts = json.array()
+    for i, e in array_items(v.get("extensions"), ep)? {
+        exts.push(extension(e, issues.index(ep, i))?)
+    }
+    if exts.len() < 1 {
+        return fail("Expected a value with a length of at least 1, got []", ep)
+    }
+    o.set("extensions", exts)
+    if !v.has("languageId") {
+        return fail("Missing key", issues.key(path, "languageId"))
+    }
+    o.set("languageId", json.text(non_empty(v.get("languageId"), issues.key(path, "languageId"))?))
+    return o
+}
+
+fn language_servers_list(v: json.Value, path: str): Result<json.Value> {
+    var out = json.array()
+    for i, item in array_items(v, path)? {
+        out.push(language_server(item, issues.index(path, i))?)
+    }
+    return out
+}
+
+/// `validateLanguageServers`: no built-in id or extension, nothing claimed twice.
+fn check_language_servers(servers: json.Value, path: str): Result<void> {
+    var ids = Set<String>.new()
+    var exts = Set<String>.new()
+    const builtin_ids = BUILTIN_SERVER_IDS
+    const builtin_exts = BUILTIN_EXTENSIONS
+    for i in 0..servers.len() {
+        const s = servers.at(i)
+        const id = s.get("serverId").as_text() ?? "".copy()
+        for b in builtin_ids {
+            if b == id {
+                return error(issues.at("serverId '{id}' is reserved for a built-in server", path))
+            }
+        }
+        if !ids.insert(id.copy()) {
+            return error(issues.at("duplicate serverId '{id}'", path))
+        }
+        const es = s.get("extensions")
+        for j in 0..es.len() {
+            const e = es.at(j).as_text() ?? "".copy()
+            for b in builtin_exts {
+                if b == e {
+                    return error(issues.at("extension '{e}' is handled by a built-in server", path))
+                }
+            }
+            if !exts.insert(e.copy()) {
+                return error(issues.at("extension '{e}' is claimed by more than one language server", path))
+            }
+        }
+    }
+}
+
+fn dec_language_servers(v: json.Value, p: str): Result<json.Value> {
+    const servers = language_servers_list(v, p)?
+    check_language_servers(servers, p)?
+    return servers
+}
+
+fn dec_language_servers_patch(v: json.Value, p: str): Result<json.Value> {
+    return language_servers_list(v, p)
+}
+
+// ---------- the settings ----------
+
+fn observability(v: json.Value, path: str, patch: bool): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    field(v, mut o, "otlpTracesUrl", path, dec_trimmed, dflt(patch, json.text("")))?
+    field(v, mut o, "otlpMetricsUrl", path, dec_trimmed, dflt(patch, json.text("")))?
+    return o
+}
+
+fn knowledge_graph(v: json.Value, path: str, patch: bool): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    field(v, mut o, "enabled", path, dec_bool, dflt(patch, json.boolean(false)))?
+    field(v, mut o, "graphifyPath", path, dec_trimmed, dflt(patch, json.text("")))?
+    field(v, mut o, "autoRebuild", path, dec_bool, dflt(patch, json.boolean(false)))?
+    field(v, mut o, "retentionDays", path, dec_non_negative, dflt(patch, json.int(60)))?
+    field(v, mut o, "maxStoreMegabytes", path, dec_non_negative, dflt(patch, json.int(2048)))?
+    return o
+}
+
+fn dec_compact(v: json.Value, p: str): Result<json.Value> {
+    return int_between(v, p, 100000, 1000000)
+}
+
+fn dec_reference(v: json.Value, p: str): Result<json.Value> {
+    return int_between(v, p, 1000, 100000)
+}
+
+fn dec_millis(v: json.Value, p: str): Result<json.Value> {
+    return millis(v, p)
+}
+
+fn dec_env_mode(v: json.Value, p: str): Result<json.Value> {
+    return literal(v, p, ["local", "worktree"])
+}
+
+fn dec_instances(v: json.Value, p: str): Result<json.Value> {
+    return instances(v, p)
+}
+
+fn default_selection(): json.Value {
+    var s = json.object()
+    s.set("instanceId", json.text("codex"))
+    s.set("model", json.text(DEFAULT_TEXT_MODEL))
+    return s
+}
+
+/// Decodes `ServerSettings` (`patch` false) or `ServerSettingsPatch` (`patch` true) from
+/// JSON. The error is Effect's message for the first problem, with its path under `path`.
+fn decode_with(v: json.Value, path: str, patch: bool): Result<json.Value> {
+    expect_object(v, path)?
+    var o = json.object()
+    field(v, mut o, "enableAssistantStreaming", path, dec_bool, dflt(patch, json.boolean(true)))?
+    field(v, mut o, "enableProviderUpdateChecks", path, dec_bool, dflt(patch, json.boolean(true)))?
+    field(v, mut o, "autoCompactEnabled", path, dec_bool, dflt(patch, json.boolean(true)))?
+    field(v, mut o, "autoCompactThresholdTokens", path, dec_compact, dflt(patch, json.int(200000)))?
+    field(v, mut o, "threadReferenceMaxChars", path, dec_reference, dflt(patch, json.int(32000)))?
+    field(v, mut o, "automaticGitFetchInterval", path, dec_millis, dflt(patch, json.int(30000)))?
+    field(v, mut o, "defaultThreadEnvMode", path, dec_env_mode, dflt(patch, json.text("local")))?
+    field(v, mut o, "newWorktreesStartFromOrigin", path, dec_bool, dflt(patch, json.boolean(true)))?
+    field(v, mut o, "addProjectBaseDirectory", path, dec_trimmed, dflt(patch, json.text("")))?
+    if patch {
+        field(v, mut o, "textGenerationModelSelection", path, dec_model_selection_patch, None)?
+        if v.has("observability") {
+            o.set("observability", observability(v.get("observability"), issues.key(path, "observability"), true)?)
+        }
+    } else {
+        field(v, mut o, "textGenerationModelSelection", path, dec_model_selection, Some(default_selection()))?
+    }
+    if v.has("providers") || !patch {
+        o.set("providers", providers(if v.has("providers") { v.get("providers") } else { json.object() }, issues.key(path, "providers"), patch)?)
+    }
+    field(v, mut o, "providerInstances", path, dec_instances, dflt(patch, json.object()))?
+    if !patch {
+        o.set("observability", observability(if v.has("observability") { v.get("observability") } else { json.object() }, issues.key(path, "observability"), false)?)
+        field(v, mut o, "languageServers", path, dec_language_servers, Some(json.array()))?
+    } else {
+        field(v, mut o, "languageServers", path, dec_language_servers_patch, None)?
+    }
+    if v.has("knowledgeGraph") || !patch {
+        o.set("knowledgeGraph", knowledge_graph(if v.has("knowledgeGraph") { v.get("knowledgeGraph") } else { json.object() }, issues.key(path, "knowledgeGraph"), patch)?)
+    }
+    return o
+}
+
+/// `ServerSettings` from JSON, every default filled in.
+pub fn decode(v: json.Value): Result<json.Value> {
+    return decode_with(v, "", false)
+}
+
+/// `DEFAULT_SERVER_SETTINGS`.
+pub fn defaults(): json.Value {
+    return decode(json.object()) ?? json.object()
+}
+
+/// The settings in `settings.json`'s text, or `None` when the text or a value in it is not
+/// valid, when Node uses the defaults.
+pub fn from_file(text: str): json.Value? {
+    const v = issues.parse_lenient(text).ok()?
+    return decode(v).ok()
+}
+
+/// The payload of `server.updateSettings`, `{ patch }`: its decoded patch, or Effect's message
+/// for the defect Node answers with.
+pub fn decode_payload(payload: json.Value): Result<json.Value> {
+    expect_object(payload, "")?
+    if !payload.has("patch") {
+        return error(issues.at("Missing key", "[\"patch\"]"))
+    }
+    return decode_with(payload.get("patch"), "[\"patch\"]", true)
+}
+
+// ---------- patches ----------
+
+fn is_object(v: json.Value): bool {
+    return match v {
+        Object(_) => true,
+        _ => false,
+    }
+}
+
+/// `deepMerge` in `packages/shared/src/Struct.ts`; arrays are values.
+fn deep_merge(current: json.Value, patch: json.Value): json.Value {
+    if !is_object(current) || !is_object(patch) {
+        return patch.copy()
+    }
+    var next = current.copy()
+    match patch {
+        Object(fields) => {
+            for k, value in fields {
+                const existing = next.get(k)
+                if is_object(existing) && is_object(value) {
+                    next.set(k, deep_merge(existing, value))
+                } else {
+                    next.set(k, value.copy())
+                }
+            }
+        }
+        _ => {}
+    }
+    return next
+}
+
+/// `mergeModelSelectionOptionsById`; `None` for no options.
+fn merge_options(current: json.Value, patch: json.Value?): json.Value? {
+    const p = patch ?? return if current.is_null() { None } else { Some(current.copy()) }
+    if p.len() == 0 {
+        return None
+    }
+    var order: List<String> = []
+    var values = Map<String, json.Value>.new()
+    for i in 0..current.len() {
+        const id = current.at(i).get("id").as_text() ?? continue
+        if !values.contains(id) {
+            order.push(id.copy())
+        }
+        values[id] = current.at(i).get("value")
+    }
+    for i in 0..p.len() {
+        const id = p.at(i).get("id").as_text() ?? continue
+        if !values.contains(id) {
+            order.push(id.copy())
+        }
+        values[id] = p.at(i).get("value")
+    }
+    var out = json.array()
+    for id in order {
+        var o = json.object()
+        o.set("id", json.text(id))
+        o.set("value", values.get(id).copy() ?? json.Value.Null)
+        out.push(o)
+    }
+    return out
+}
+
+/// `applyServerSettingsPatch`: a deep merge, with `providerInstances`, `languageServers` and
+/// `automaticGitFetchInterval` replaced whole, and the text generation model replaced (its
+/// options with it) when the patch names a provider or model, or its options merged by id.
+pub fn apply_patch(current: json.Value, patch: json.Value): json.Value {
+    var merge_part = patch.copy()
+    var for_merge = json.object()
+    match merge_part {
+        Object(fields) => {
+            for k, v in fields {
+                if k != "automaticGitFetchInterval" {
+                    for_merge.set(k, v.copy())
+                }
+            }
+        }
+        _ => {}
+    }
+    var next = deep_merge(current, for_merge)
+    const replaced = ["providerInstances", "languageServers", "automaticGitFetchInterval"]
+    for k in replaced {
+        if patch.has(k) {
+            next.set(k, patch.get(k))
+        }
+    }
+    if !patch.has("textGenerationModelSelection") {
+        return next
+    }
+    const sel = patch.get("textGenerationModelSelection")
+    const cur = current.get("textGenerationModelSelection")
+    const instance_id = sel.get("instanceId").as_text() ?? cur.get("instanceId").as_text() ?? "".copy()
+    const model = sel.get("model").as_text() ?? cur.get("model").as_text() ?? "".copy()
+    const sel_options: json.Value? = if sel.has("options") { Some(sel.get("options")) } else { None }
+    const options = if sel.has("instanceId") || sel.has("model") { sel_options } else { merge_options(cur.get("options"), sel_options) }
+    var s = json.object()
+    s.set("instanceId", json.text(instance_id))
+    s.set("model", json.text(model))
+    if const o = options {
+        if o.len() > 0 {
+            s.set("options", o.copy())
+        }
+    }
+    next.set("textGenerationModelSelection", s)
+    return next
+}
+
+// ---------- the file ----------
+
+/// `Equal.equals` on JSON: objects equal whatever the order of their fields.
+pub fn equal(a: json.Value, b: json.Value): bool {
+    match a {
+        Object(fa) => {
+            match b {
+                Object(fb) => {
+                    if fa.len != fb.len {
+                        return false
+                    }
+                    for k, v in fa {
+                        const other = fb.get(k) ?? return false
+                        if !equal(v, other) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        Array(ia) => {
+            match b {
+                Array(ib) => {
+                    if ia.len != ib.len {
+                        return false
+                    }
+                    for i in 0..ia.len {
+                        if !equal(ia[i], ib[i]) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        _ => return a.to_json() == b.to_json(),
+    }
+}
+
+fn is_atomic(key: str): bool {
+    const all = ATOMIC_KEYS
+    for k in all {
+        if k == key {
+            return true
+        }
+    }
+    return false
+}
+
+/// `stripDefaultServerSettings`: what differs from the defaults; `None` for nothing.
+fn strip(current: json.Value, defaults: json.Value?): json.Value? {
+    const d = defaults ?? json.Value.Null
+    const is_array = match current {
+        Array(_) => true,
+        _ => false,
+    }
+    const d_array = match d {
+        Array(_) => true,
+        _ => false,
+    }
+    if is_array || d_array {
+        return if defaults != None && equal(current, d) { None } else { Some(current.copy()) }
+    }
+    if is_object(current) && is_object(d) {
+        var next = json.object()
+        match current {
+            Object(fields) => {
+                for k, v in fields {
+                    const dv: json.Value? = if d.has(k) { Some(d.get(k)) } else { None }
+                    if is_atomic(k) {
+                        if dv == None || !equal(v, dv ?? json.Value.Null) {
+                            next.set(k, v.copy())
+                        }
+                    } else if const s = strip(v, dv) {
+                        next.set(k, s)
+                    }
+                }
+            }
+            _ => {}
+        }
+        return if next.len() > 0 { Some(next) } else { None }
+    }
+    if defaults != None && equal(current, d) {
+        return None
+    }
+    return current.copy()
+}
+
+/// `settings.json`'s text for some settings: only what differs from the defaults, pretty
+/// JSON and a newline, as Node writes it.
+pub fn encode_file(settings: json.Value): String {
+    const sparse = strip(settings, Some(defaults())) ?? json.object()
+    return "{sparse.pretty()}\n"
+}
+
+// ---------- secrets of provider environments ----------
+
+/// The name of the secret that holds a sensitive environment variable of a provider instance
+/// (`providerEnvironmentSecretName`).
+pub fn secret_name(instance_id: str, name: str): String {
+    return "provider-env-{encoding.base64url(instance_id.bytes().to_list())}-{encoding.base64url(name.bytes().to_list())}"
+}
+
+/// A change to the secret store that writing settings needs.
+pub enum SecretOp {
+    /// Writes `value` as the secret `name`.
+    Set(name: String, value: String, instance_id: String, variable: String)
+    /// Removes the secret; `stale` for one of a variable that is gone.
+    Remove(name: String, instance_id: String, variable: String, stale: bool)
+}
+
+fn without_key(v: json.Value, key: str): json.Value {
+    var o = json.object()
+    match v {
+        Object(fields) => {
+            for k, x in fields {
+                if k != key {
+                    o.set(k, x.copy())
+                }
+            }
+        }
+        _ => {}
+    }
+    return o
+}
+
+/// `redactProviderEnvironmentVariable`.
+fn redact_variable(v: json.Value): json.Value {
+    if !(v.get("sensitive").as_bool() ?? false) {
+        return without_key(v, "valueRedacted")
+    }
+    var o = v.copy()
+    const had = (v.get("value").as_text() ?? "".copy()).len > 0 || (v.get("valueRedacted").as_bool() ?? false)
+    o.set("value", json.text(""))
+    if had {
+        o.set("valueRedacted", json.boolean(true))
+    }
+    return o
+}
+
+/// Maps the environments of the provider instances.
+fn map_environments(settings: json.Value, f: fn(str, json.Value): json.Value): json.Value {
+    var out = settings.copy()
+    var instances = json.object()
+    match settings.get("providerInstances") {
+        Object(fields) => {
+            for id, inst in fields {
+                if inst.has("environment") {
+                    var i2 = inst.copy()
+                    var env = json.array()
+                    const e = inst.get("environment")
+                    for j in 0..e.len() {
+                        env.push(f(id, e.at(j)))
+                    }
+                    i2.set("environment", env)
+                    instances.set(id, i2)
+                } else {
+                    instances.set(id, inst.copy())
+                }
+            }
+        }
+        _ => {}
+    }
+    out.set("providerInstances", instances)
+    return out
+}
+
+fn redact_entry(id: str, v: json.Value): json.Value {
+    return redact_variable(v)
+}
+
+/// `redactServerSettingsForClient`: sensitive values are never sent.
+pub fn redact(settings: json.Value): json.Value {
+    return map_environments(settings, redact_entry)
+}
+
+/// The secrets `materialize` needs.
+pub fn needed_secrets(settings: json.Value): List<String> {
+    var out: List<String> = []
+    match settings.get("providerInstances") {
+        Object(fields) => {
+            for id, inst in fields {
+                const e = inst.get("environment")
+                for j in 0..e.len() {
+                    const v = e.at(j)
+                    if (v.get("sensitive").as_bool() ?? false) && (v.get("valueRedacted").as_bool() ?? false) {
+                        out.push(secret_name(id, v.get("name").as_text() ?? "".copy()))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+/// `materializeProviderEnvironmentSecrets`: redacted sensitive values read back from the
+/// secrets (`""` for a secret that is missing).
+pub fn materialize(settings: json.Value, secrets: Map<String, String>): json.Value {
+    var out = settings.copy()
+    var instances = json.object()
+    match settings.get("providerInstances") {
+        Object(fields) => {
+            for id, inst in fields {
+                if !inst.has("environment") {
+                    instances.set(id, inst.copy())
+                    continue
+                }
+                var i2 = inst.copy()
+                var env = json.array()
+                const e = inst.get("environment")
+                for j in 0..e.len() {
+                    var v = e.at(j)
+                    if (v.get("sensitive").as_bool() ?? false) && (v.get("valueRedacted").as_bool() ?? false) {
+                        const name = secret_name(id, v.get("name").as_text() ?? "".copy())
+                        v.set("value", json.text(secrets.get(name).copy() ?? "".copy()))
+                    }
+                    env.push(v)
+                }
+                i2.set("environment", env)
+                instances.set(id, i2)
+            }
+        }
+        _ => {}
+    }
+    out.set("providerInstances", instances)
+    return out
+}
+
+/// What `persistProviderEnvironmentSecrets` does: the secrets to write and remove, in its
+/// order, and the settings to keep, with sensitive values redacted.
+pub fn persist_secrets(current: json.Value, next: json.Value): (List<SecretOp>, json.Value) {
+    var ops: List<SecretOp> = []
+    var kept = Set<String>.new()
+    var out = next.copy()
+    var instances = json.object()
+    match next.get("providerInstances") {
+        Object(fields) => {
+            for id, inst in fields {
+                if !inst.has("environment") {
+                    instances.set(id, inst.copy())
+                    continue
+                }
+                var env = json.array()
+                const e = inst.get("environment")
+                for j in 0..e.len() {
+                    const v = e.at(j)
+                    const name = v.get("name").as_text() ?? "".copy()
+                    const secret = secret_name(id, name)
+                    if !(v.get("sensitive").as_bool() ?? false) {
+                        ops.push(SecretOp.Remove(secret, id.copy(), name, false))
+                        env.push(redact_variable(v))
+                        continue
+                    }
+                    _ = kept.insert(secret.copy())
+                    if !(v.get("valueRedacted").as_bool() ?? false) {
+                        const value = v.get("value").as_text() ?? "".copy()
+                        if value.len > 0 {
+                            ops.push(SecretOp.Set(secret, value, id.copy(), name))
+                            var r = v.copy()
+                            r.set("value", json.text(""))
+                            r.set("valueRedacted", json.boolean(true))
+                            env.push(r)
+                        } else {
+                            ops.push(SecretOp.Remove(secret, id.copy(), name, false))
+                            env.push(without_key(v, "valueRedacted"))
+                        }
+                        continue
+                    }
+                    env.push(redact_variable(v))
+                }
+                var i2 = inst.copy()
+                i2.set("environment", env)
+                instances.set(id, i2)
+            }
+        }
+        _ => {}
+    }
+    out.set("providerInstances", instances)
+    match current.get("providerInstances") {
+        Object(fields) => {
+            for id, inst in fields {
+                const e = inst.get("environment")
+                for j in 0..e.len() {
+                    const v = e.at(j)
+                    if !(v.get("sensitive").as_bool() ?? false) {
+                        continue
+                    }
+                    const name = v.get("name").as_text() ?? "".copy()
+                    const secret = secret_name(id, name)
+                    if !kept.contains(secret) {
+                        ops.push(SecretOp.Remove(secret, id.copy(), name, true))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return (ops, out)
+}
+
+// ---------- text generation ----------
+
+fn text_model_for(provider: str): String {
+    if provider == "codex" {
+        return DEFAULT_TEXT_MODEL.copy()
+    } else if provider == "claudeAgent" {
+        return "claude-haiku-4-5".copy()
+    } else if provider == "cursor" {
+        return "composer-2".copy()
+    } else if provider == "opencode" {
+        return "openai/gpt-5".copy()
+    } else if provider == "grok" {
+        return "grok-build".copy()
+    }
+    return DEFAULT_TEXT_MODEL.copy()
+}
+
+/// `resolveTextGenerationProvider`: a text generation model whose provider is turned off
+/// falls back to the first provider that is on, with its default model. The file keeps the
+/// choice, for when the provider is turned on again.
+pub fn resolve_text_generation(settings: json.Value): json.Value {
+    const sel = settings.get("textGenerationModelSelection")
+    const id = sel.get("instanceId").as_text() ?? "".copy()
+    const instances = settings.get("providerInstances")
+    if instances.has(id) {
+        if instances.get(id).get("enabled").as_bool() ?? true {
+            return settings.copy()
+        }
+    } else if is_slug(id) && (settings.get("providers").get(id).get("enabled").as_bool() ?? false) {
+        return settings.copy()
+    }
+    const all = PROVIDERS
+    for p in all {
+        if settings.get("providers").get(p).get("enabled").as_bool() ?? false {
+            var out = settings.copy()
+            var s = json.object()
+            s.set("instanceId", json.text(p))
+            s.set("model", json.text(text_model_for(p)))
+            out.set("textGenerationModelSelection", s)
+            return out
+        }
+    }
+    return settings.copy()
+}
+
+// ---------- errors ----------
+
+/// `ServerSettingsError`, as it is sent: the cause as Effect encodes an error.
+pub fn error_value(settings_path: str, operation: str, instance_id: String?, variable: String?, cause: str): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("ServerSettingsError"))
+    e.set("settingsPath", json.text(settings_path))
+    e.set("operation", json.text(operation))
+    if const i = instance_id {
+        e.set("providerInstanceId", json.text(i))
+    }
+    if const v = variable {
+        e.set("environmentVariable", json.text(v))
+    }
+    var c = json.object()
+    c.set("message", json.text(cause))
+    e.set("cause", c)
+    return e
+}
+
+test "the defaults are Node's" {
+    const d = defaults()
+    assert d.to_json() == "\{\"enableAssistantStreaming\":true,\"enableProviderUpdateChecks\":true,\"autoCompactEnabled\":true,\"autoCompactThresholdTokens\":200000,\"threadReferenceMaxChars\":32000,\"automaticGitFetchInterval\":30000,\"defaultThreadEnvMode\":\"local\",\"newWorktreesStartFromOrigin\":true,\"addProjectBaseDirectory\":\"\",\"textGenerationModelSelection\":\{\"instanceId\":\"codex\",\"model\":\"gpt-5.6-luna\"\},\"providers\":\{\"codex\":\{\"enabled\":true,\"binaryPath\":\"codex\",\"homePath\":\"\",\"shadowHomePath\":\"\",\"launchArgs\":\"\",\"customModels\":[]\},\"claudeAgent\":\{\"enabled\":true,\"binaryPath\":\"claude\",\"homePath\":\"\",\"customModels\":[],\"launchArgs\":\"\"\},\"cursor\":\{\"enabled\":false,\"binaryPath\":\"cursor-agent\",\"apiEndpoint\":\"\",\"customModels\":[]\},\"grok\":\{\"enabled\":true,\"binaryPath\":\"grok\",\"customModels\":[]\},\"opencode\":\{\"enabled\":true,\"binaryPath\":\"opencode\",\"serverUrl\":\"\",\"serverPassword\":\"\",\"customModels\":[]\}\},\"providerInstances\":\{\},\"observability\":\{\"otlpTracesUrl\":\"\",\"otlpMetricsUrl\":\"\"\},\"languageServers\":[],\"knowledgeGraph\":\{\"enabled\":false,\"graphifyPath\":\"\",\"autoRebuild\":false,\"retentionDays\":60,\"maxStoreMegabytes\":2048\}\}"
+    assert encode_file(d) == "\{\}\n"
+}
+
+test "a lenient file with legacy fields decodes as Node decodes it" {
+    const s = from_file("\{\n // c\n \"enableAssistantStreaming\": false,\n \"addProjectBaseDirectory\": \"  ~/code  \",\n \"textGenerationModelSelection\": \{\"provider\": \"claudeAgent\", \"model\": \"claude-haiku-4-5\", \"options\": \{\"effort\": \" high \", \"x\": 3\}\},\n \"providers\": \{\"codex\": \{\"binaryPath\": \"\"\}, \"cursor\": \{\"enabled\": true\}\},\n \"unknownKey\": 1,\n\}") ?? panic("not decoded")
+    assert s.get("addProjectBaseDirectory").as_text() == Some("~/code".copy())
+    assert s.get("textGenerationModelSelection").to_json() == "\{\"instanceId\":\"claudeAgent\",\"model\":\"claude-haiku-4-5\",\"options\":[\{\"id\":\"effort\",\"value\":\"high\"\}]\}"
+    assert s.get("providers").get("codex").get("binaryPath").as_text() == Some("codex".copy())
+    assert !s.has("unknownKey")
+    assert from_file("\{\"autoCompactThresholdTokens\": 5\}") == None
+    assert from_file("not json") == None
+}
+
+fn msg(r: Result<json.Value>): String {
+    if const e = r.err() {
+        return e.message.copy()
+    }
+    return String.new()
+}
+
+test "patches are checked with Effect's messages" {
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"autoCompactThresholdTokens\":5\}\}")?)) == "Expected a value between 100000 and 1000000, got 5\n  at [\"patch\"][\"autoCompactThresholdTokens\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"enableAssistantStreaming\":\"yes\"\}\}")?)) == "Expected boolean, got \"yes\"\n  at [\"patch\"][\"enableAssistantStreaming\"]"
+    assert msg(decode_payload(json.object())) == "Missing key\n  at [\"patch\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"defaultThreadEnvMode\":\"x\"\}\}")?)) == "Expected \"local\" | \"worktree\", got \"x\"\n  at [\"patch\"][\"defaultThreadEnvMode\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"textGenerationModelSelection\":\{\"model\":\"  \"\}\}\}")?)) == "Expected a value with a length of at least 1, got \"\"\n  at [\"patch\"][\"textGenerationModelSelection\"][\"model\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"autoCompactThresholdTokens\":150000.5\}\}")?)) == "Expected an integer, got 150000.5\n  at [\"patch\"][\"autoCompactThresholdTokens\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"knowledgeGraph\":\{\"retentionDays\":-1\}\}\}")?)) == "Expected a value greater than or equal to 0, got -1\n  at [\"patch\"][\"knowledgeGraph\"][\"retentionDays\"]"
+    assert msg(decode_payload(json.parse("\{\"patch\":\{\"providerInstances\":\{\"bad id\":\{\"driver\":\"codex\"\}\}\}\}")?)) == "Expected a string matching the RegExp ^[a-zA-Z][a-zA-Z0-9_-]*$, got \"bad id\"\n  at [\"patch\"][\"providerInstances\"][\"bad id\"]"
+    const ok = decode_payload(json.parse("\{\"patch\":\{\"foo\":1,\"providers\":\{\"codex\":\{\"binaryPath\":\"  /x \"\}\}\}\}")?)?
+    assert ok.to_json() == "\{\"providers\":\{\"codex\":\{\"binaryPath\":\"/x\"\}\}\}"
+}
+
+test "patches merge, replace and keep the text generation options" {
+    const d = defaults()
+    var s = apply_patch(d, json.parse("\{\"enableAssistantStreaming\":false,\"providers\":\{\"codex\":\{\"binaryPath\":\"/x/codex\"\}\},\"textGenerationModelSelection\":\{\"instanceId\":\"claudeAgent\",\"model\":\"claude-haiku-4-5\",\"options\":[\{\"id\":\"effort\",\"value\":\"high\"\}]\},\"automaticGitFetchInterval\":60000\}")?)
+    s = decode(s)?
+    s = apply_patch(s, json.parse("\{\"textGenerationModelSelection\":\{\"options\":[\{\"id\":\"fast\",\"value\":true\}]\}\}")?)
+    s = decode(s)?
+    assert s.get("textGenerationModelSelection").to_json() == "\{\"instanceId\":\"claudeAgent\",\"model\":\"claude-haiku-4-5\",\"options\":[\{\"id\":\"effort\",\"value\":\"high\"\},\{\"id\":\"fast\",\"value\":true\}]\}"
+    assert encode_file(s) == "\{\n  \"enableAssistantStreaming\": false,\n  \"automaticGitFetchInterval\": 60000,\n  \"textGenerationModelSelection\": \{\n    \"instanceId\": \"claudeAgent\",\n    \"model\": \"claude-haiku-4-5\",\n    \"options\": [\n      \{\n        \"id\": \"effort\",\n        \"value\": \"high\"\n      \},\n      \{\n        \"id\": \"fast\",\n        \"value\": true\n      \}\n    ]\n  \},\n  \"providers\": \{\n    \"codex\": \{\n      \"binaryPath\": \"/x/codex\"\n    \}\n  \}\n\}\n"
+    const arrays = apply_patch(decode(apply_patch(d, json.parse("\{\"providers\":\{\"codex\":\{\"customModels\":[\"m1\",\"m2\"]\}\}\}")?))?, json.parse("\{\"providers\":\{\"codex\":\{\"customModels\":[\"m3\"]\}\}\}")?)
+    assert arrays.get("providers").get("codex").get("customModels").to_json() == "[\"m3\"]"
+}
+
+test "language servers that clash fail when the settings are normalized" {
+    const d = defaults()
+    const p = decode_payload(json.parse("\{\"patch\":\{\"languageServers\":[\{\"serverId\":\"rb\",\"displayName\":\"R\",\"command\":\"x\",\"extensions\":[\"RB\"],\"languageId\":\"ruby\"\},\{\"serverId\":\"rb\",\"displayName\":\"R\",\"command\":\"x\",\"extensions\":[\"rake\"],\"languageId\":\"ruby\"\}]\}\}")?)?
+    assert p.get("languageServers").at(0).get("extensions").to_json() == "[\".rb\"]"
+    assert msg(decode(apply_patch(d, p))) == "duplicate serverId 'rb'\n  at [\"languageServers\"]"
+}
+
+test "secrets of sensitive variables are kept apart and redacted" {
+    const d = defaults()
+    const p = decode_payload(json.parse("\{\"patch\":\{\"providerInstances\":\{\"codex_personal\":\{\"driver\":\"codex\",\"displayName\":\" Personal \",\"environment\":[\{\"name\":\"API_KEY\",\"value\":\"secret\",\"sensitive\":true\},\{\"name\":\"X\",\"value\":\"1\"\}]\}\}\}\}")?)?
+    const (ops, kept) = persist_secrets(d, apply_patch(d, p))
+    assert ops.len == 2
+    match ops[0] {
+        Set(name, value, _, _) => {
+            assert name == "provider-env-Y29kZXhfcGVyc29uYWw-QVBJX0tFWQ" && value == "secret"
+        }
+        _ => panic("not a set"),
+    }
+    const s = decode(kept)?
+    assert s.get("providerInstances").get("codex_personal").to_json() == "\{\"driver\":\"codex\",\"displayName\":\"Personal\",\"environment\":[\{\"name\":\"API_KEY\",\"value\":\"\",\"sensitive\":true,\"valueRedacted\":true\},\{\"name\":\"X\",\"value\":\"1\",\"sensitive\":false\}]\}"
+    assert needed_secrets(s) == ["provider-env-Y29kZXhfcGVyc29uYWw-QVBJX0tFWQ"]
+    var secrets = Map<String, String>.new()
+    secrets["provider-env-Y29kZXhfcGVyc29uYWw-QVBJX0tFWQ"] = "secret".copy()
+    const full = materialize(s, secrets)
+    assert full.get("providerInstances").get("codex_personal").get("environment").at(0).get("value").as_text() == Some("secret".copy())
+    assert redact(full).get("providerInstances").get("codex_personal").get("environment").at(0).get("value").as_text() == Some("".copy())
+}
+
+test "text generation falls back to a provider that is on" {
+    const d = defaults()
+    const off = decode(apply_patch(d, json.parse("\{\"providers\":\{\"codex\":\{\"enabled\":false\},\"claudeAgent\":\{\"enabled\":false\},\"grok\":\{\"enabled\":false\}\},\"textGenerationModelSelection\":\{\"instanceId\":\"codex\",\"model\":\"gpt-5\"\}\}")?))?
+    assert resolve_text_generation(off).get("textGenerationModelSelection").to_json() == "\{\"instanceId\":\"opencode\",\"model\":\"openai/gpt-5\"\}"
+    assert resolve_text_generation(d).get("textGenerationModelSelection").to_json() == "\{\"instanceId\":\"codex\",\"model\":\"gpt-5.6-luna\"\}"
+}
