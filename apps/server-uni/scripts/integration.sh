@@ -13,7 +13,13 @@
 #   (f) settings, keybindings and getConfig answered by the gateway as Node answers them, from
 #       the same files, leaving the same files;
 #   (g) settings.json and keybindings.json edited by hand reach a subscribeServerConfig
-#       subscriber, one chunk per Ack.
+#       subscriber, one chunk per Ack;
+# and slice 3's spike_workspace:
+#   (h) the workspace methods (projects.*, filesystem.browse, assets.createUrl) answered by the
+#       gateway as Node answers them, from the same seeded workspaces, leaving the same files;
+#   (i) asset URLs Node signed are served by the gateway over HTTP as Node serves them;
+#   (j) files written by hand reach a projects.subscribeWorkspaceChanges subscriber, one chunk
+#       per Ack.
 #
 # Needs: Node 24 on PATH, apps/server built (pnpm --filter t3 build:bundle), cargo, python3,
 # and UNI pointing at a Uni compiler (see apps/server-uni/README.md).
@@ -92,6 +98,16 @@ expect spike_config '(a) the gateway answered all' "(f) every answer and file th
 expect spike_config 'an edit to settings.json by hand reached' "(g) settings.json edited by hand reached the subscriber"
 expect spike_config 'one chunk per Ack' "(g) one chunk per Ack"
 expect spike_config 'an edit to keybindings.json by hand reached' "(g) keybindings.json edited by hand reached the subscriber"
+
+# (h)-(j): slice 3, Node alone and then the gateway from the same workspaces.
+run spike_workspace env VITRE_GATEWAY="$gateway" VITRE_SPIKE_HOME="$scratch/home-workspace" \
+    cargo run -q -p vitre-rpc --example spike_workspace
+expect spike_workspace '\[uni-gateway\] native projects.searchEntries' "(h) projects.searchEntries answered by the gateway"
+expect spike_workspace '\[uni-gateway\] native projects.subscribeWorkspaceChanges' "(h) the workspace change stream answered by the gateway"
+expect spike_workspace '(a) the gateway answered all' "(h) every answer and workspace the same as Node's"
+expect spike_workspace '(b) the gateway served the' "(i) Node's signed asset URLs served by the gateway"
+expect spike_workspace 'gateway: a file written by hand reached' "(j) a file written by hand reached the subscriber"
+expect spike_workspace 'gateway: one chunk per Ack' "(j) one chunk per Ack"
 
 # (e)
 run shutdown python3 -I apps/server-uni/scripts/shutdown_check.py "$gateway" "$entry" "$scratch/shutdown"
