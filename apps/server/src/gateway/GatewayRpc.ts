@@ -8,13 +8,14 @@
  *
  * @module GatewayRpc
  */
-import { EnvironmentAuthorizationError } from "@t3tools/contracts";
+import { EnvironmentAuthorizationError, VcsStatusRemoteResult } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/unstable/rpc/Rpc";
 import * as RpcGroup from "effect/unstable/rpc/RpcGroup";
 
 export const GATEWAY_WS_METHODS = {
   subscribeVcsRefreshRequests: "gateway.subscribeVcsRefreshRequests",
+  vcsStatusPr: "gateway.vcsStatusPr",
 } as const;
 
 export const GatewayVcsRefreshRequest = Schema.Struct({
@@ -33,4 +34,19 @@ export const GatewaySubscribeVcsRefreshRequestsRpc = Rpc.make(
   },
 );
 
-export const GatewayRpcGroup = RpcGroup.make(GatewaySubscribeVcsRefreshRequestsRpc);
+/**
+ * The change request of a branch, for the gateway's remote status: looked up by this server's
+ * source-control providers, with their caches (two minutes, twenty seconds after a failure,
+ * the last one known kept through failures). `invalidate` bumps the lookup's epoch, as an
+ * explicit refresh does here. Any failure answers `null`, as the status here does.
+ */
+export const GatewayVcsStatusPrRpc = Rpc.make(GATEWAY_WS_METHODS.vcsStatusPr, {
+  payload: Schema.Struct({ cwd: Schema.String, invalidate: Schema.Boolean }),
+  success: Schema.Struct({ pr: VcsStatusRemoteResult.fields.pr }),
+  error: EnvironmentAuthorizationError,
+});
+
+export const GatewayRpcGroup = RpcGroup.make(
+  GatewaySubscribeVcsRefreshRequestsRpc,
+  GatewayVcsStatusPrRpc,
+);

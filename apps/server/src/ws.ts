@@ -518,18 +518,29 @@ const makeGatewayRpcLayer = (currentSession: EnvironmentAuth.AuthenticatedSessio
     Effect.gen(function* () {
       // Optional, so that layers built without it (as in tests) still serve the socket.
       const refreshFeed = yield* Effect.serviceOption(VcsRefreshFeed.VcsRefreshFeed);
+      const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+      const missingScope = () =>
+        new EnvironmentAuthorizationError({
+          message: `The authenticated token is missing required scope: ${AuthOrchestrationReadScope}.`,
+          requiredScope: AuthOrchestrationReadScope,
+        });
       return GatewayRpcGroup.of({
+        [GATEWAY_WS_METHODS.vcsStatusPr]: (input) =>
+          currentSession.scopes.includes(AuthOrchestrationReadScope)
+            ? (input.invalidate ? gitWorkflow.invalidateStatus(input.cwd) : Effect.void).pipe(
+                Effect.andThen(
+                  gitWorkflow.remoteStatus({ cwd: input.cwd }, { refreshUpstream: false }),
+                ),
+                Effect.map((remote) => ({ pr: remote?.pr ?? null })),
+                Effect.orElseSucceed(() => ({ pr: null })),
+              )
+            : Effect.fail(missingScope()),
         [GATEWAY_WS_METHODS.subscribeVcsRefreshRequests]: () =>
           currentSession.scopes.includes(AuthOrchestrationReadScope)
             ? refreshFeed._tag === "Some"
               ? refreshFeed.value.requests
               : Stream.never
-            : Stream.fail(
-                new EnvironmentAuthorizationError({
-                  message: `The authenticated token is missing required scope: ${AuthOrchestrationReadScope}.`,
-                  requiredScope: AuthOrchestrationReadScope,
-                }),
-              ),
+            : Stream.fail(missingScope()),
       });
     }),
   );
