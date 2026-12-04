@@ -19,7 +19,12 @@
 #       gateway as Node answers them, from the same seeded workspaces, leaving the same files;
 #   (i) asset URLs Node signed are served by the gateway over HTTP as Node serves them;
 #   (j) files written by hand reach a projects.subscribeWorkspaceChanges subscriber, one chunk
-#       per Ack.
+#       per Ack;
+# and slice 4's spike_vcs, with a `gh` that fails first on PATH so that nothing reaches GitHub:
+#   (k) the VCS methods (vcs.*, review.getDiffPreview) answered by the gateway as Node answers
+#       them, from the same seeded repositories, leaving the same refs;
+#   (l) a subscribeVcsStatus subscriber gets a snapshot and the working tree's change, and sees
+#       the commit and push of git.runStackedAction (forwarded) to a local bare remote.
 #
 # Needs: Node 24 on PATH, apps/server built (pnpm --filter t3 build:bundle), cargo, python3,
 # and UNI pointing at a Uni compiler (see apps/server-uni/README.md).
@@ -108,6 +113,23 @@ expect spike_workspace '(a) the gateway answered all' "(h) every answer and work
 expect spike_workspace '(b) the gateway served the' "(i) Node's signed asset URLs served by the gateway"
 expect spike_workspace 'gateway: a file written by hand reached' "(j) a file written by hand reached the subscriber"
 expect spike_workspace 'gateway: one chunk per Ack' "(j) one chunk per Ack"
+
+# (k) and (l): slice 4, Node alone and then the gateway from the same repositories, outside
+# this repository (the spike's plain folder must not be in a git work tree).
+mkdir -p "$scratch/stub-bin"
+printf '#!/bin/sh\necho "gh is stubbed by the gateway integration test" >&2\nexit 1\n' > "$scratch/stub-bin/gh"
+chmod +x "$scratch/stub-bin/gh"
+vcs_home=$(mktemp -d "${TMPDIR:-/tmp}/vitre-spike-vcs.XXXXXX")
+run spike_vcs env PATH="$scratch/stub-bin:$PATH" VITRE_GATEWAY="$gateway" VITRE_SPIKE_HOME="$vcs_home" \
+    cargo run -q -p vitre-rpc --example spike_vcs
+rm -rf "$vcs_home"
+expect spike_vcs '\[uni-gateway\] native vcs.getFileBaseline' "(k) vcs.getFileBaseline answered by the gateway"
+expect spike_vcs '\[uni-gateway\] native review.getDiffPreview' "(k) review.getDiffPreview answered by the gateway"
+expect spike_vcs '\[uni-gateway\] native subscribeVcsStatus' "(l) the status stream answered by the gateway"
+expect spike_vcs '\[uni-gateway\] forward git.runStackedAction' "(l) git.runStackedAction forwarded to Node"
+expect spike_vcs '(a) the gateway answered all' "(k) every answer and repository the same as Node's"
+expect spike_vcs 'gateway: the subscriber saw the branch committed and pushed' "(l) the stacked commit and push reached the subscriber"
+expect spike_vcs "(b) the snapshot and the stacked action's progress are Node's" "(l) the snapshot and the progress the same as Node's"
 
 # (e)
 run shutdown python3 -I apps/server-uni/scripts/shutdown_check.py "$gateway" "$entry" "$scratch/shutdown"
