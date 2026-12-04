@@ -12,6 +12,7 @@ import http
 import json
 import proxy.forward.{Upstream}
 import rpc.connection
+import vcs.service.{Vcs}
 import workspace.service.{Workspace}
 
 /// What every handler shares. It does not change once the gateway is serving.
@@ -26,6 +27,8 @@ pub struct Gateway {
     pub config: Store
     /// The workspace methods' indexes and watches, and the asset signing (slice 3).
     pub workspace: Workspace
+    /// The VCS methods' status caches and streams (slice 4).
+    pub vcs: Vcs
 }
 
 /// The router: native routes first, the Node child for the rest.

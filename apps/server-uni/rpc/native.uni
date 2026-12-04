@@ -17,6 +17,8 @@ import json
 import rpc.envelope
 import rpc.link
 import rpc.link.{Link, Answer}
+import vcs.service as vcs_service
+import vcs.service.{Vcs}
 import workspace.service
 import workspace.service.{Workspace}
 
@@ -24,7 +26,8 @@ const READ: str = "orchestration:read"
 const OPERATE: str = "orchestration:operate"
 
 /// The native methods of slices 1 and 2, each as its tag and the scope a session needs to call
-/// it, in the order of `packages/contracts/src/rpc.ts`; slice 3's are `workspace.service.METHODS`.
+/// it, in the order of `packages/contracts/src/rpc.ts`; slice 3's are `workspace.service.METHODS`
+/// and slice 4's `vcs.service.METHODS`.
 const METHODS: [(str, str); 7] = [
     ("server.probe", READ),
     ("server.getConfig", READ),
@@ -45,6 +48,12 @@ fn scope_of(tag: str): str? {
     }
     const workspace_methods = service.METHODS
     for (t, scope) in workspace_methods {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    const vcs_methods = vcs_service.METHODS
+    for (t, scope) in vcs_methods {
         if t == tag {
             return Some(scope)
         }
@@ -72,6 +81,10 @@ pub fn tags(): List<String> {
     }
     const workspace_methods = service.METHODS
     for (t, _) in workspace_methods {
+        out.push(t.copy())
+    }
+    const vcs_methods = vcs_service.METHODS
+    for (t, _) in vcs_methods {
         out.push(t.copy())
     }
     return out
@@ -110,6 +123,7 @@ pub struct Context {
     pub store: Store
     pub link: Link
     pub workspace: Workspace
+    pub vcs: Vcs
 }
 
 fn reply_frame(request_id: str, own r: Reply): String {
@@ -164,6 +178,10 @@ pub async fn run(ctx: Context, own id: String, own tag: String, own payload: jso
     }
     if tag.starts_with("projects.") || tag == "filesystem.browse" || tag == "assets.createUrl" {
         await service.answer(ctx.workspace, ctx.link, id, tag, payload)
+        return
+    }
+    if vcs_service.handles(tag) {
+        await vcs_service.answer(ctx.vcs, ctx.link, id, tag, payload)
         return
     }
     if tag == "server.getSettings" {
@@ -363,7 +381,9 @@ test "the slice's methods are answered here, and other methods are not" {
     assert is_immediate("server.probe") && !is_immediate("server.getSettings")
     assert handles("projects.readFile") && handles("projects.subscribeWorkspaceChanges") && handles("assets.createUrl")
     assert !handles("projects.list")
-    assert tags().len == 17
+    assert handles("subscribeVcsStatus") && handles("vcs.listRefs") && handles("review.getDiffPreview")
+    assert !handles("vcs.createWorktree") && !handles("git.runStackedAction")
+    assert tags().len == 28
 }
 
 test "server.probe answers an empty object" {

@@ -24,6 +24,7 @@ import boot.secrets
 import assets.access
 import workspace.content
 import workspace.service as workspace_service
+import vcs.service as vcs_service
 import config.store
 import fs
 import http
@@ -155,6 +156,8 @@ async fn main() {
         trace: os.env("VITRE_GATEWAY_TRACE") == Some("1".copy()),
         config: prepared.config.copy(),
         workspace: workspace_service.new(assets, rg, prepared.os == "darwin"),
+        // Node's `config.cwd` is its folder, which it shares with the gateway.
+        vcs: vcs_service.new(paths.state_dir, cwd, paths.worktrees_dir, prepared.config.copy()),
     }
     // Edits to settings.json and keybindings.json made by anything else reach the streams.
     store.follow(prepared.config.copy()).detach()
