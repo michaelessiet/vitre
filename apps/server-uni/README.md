@@ -14,11 +14,12 @@ Vitre app ──HTTP + /ws──▶ vitre-server (Uni, 127.0.0.1:<app port>)
                             │          settings, keybindings, getConfig, subscribeServerConfig
                             │          (settings.json and keybindings.json, watched),
                             │          projects.*, filesystem.browse, assets.createUrl and
-                            │          GET /api/assets/* (the workspace)
+                            │          GET /api/assets/* (the workspace), vcs.*,
+                            │          subscribeVcsStatus and review.getDiffPreview (git)
                             └─ forwards the rest ──HTTP + /ws──▶ node apps/server (127.0.0.1:<private port>)
 ```
 
-## What it does today (slices 1 to 3)
+## What it does today (slices 1 to 4)
 
 - **Startup.** Reads the bootstrap envelope from standard input (`--bootstrap-fd 0`), makes
   the folders under the Vitre home, the signing secret (`userdata/secrets/server-signing-key.bin`)
@@ -74,6 +75,18 @@ Vitre app ──HTTP + /ws──▶ vitre-server (Uni, 127.0.0.1:<app port>)
   `state.sqlite`; asset tokens are signed with the `asset-access-signing-key` secret both
   servers share.
 
+- **Git (slice 4).** `vcs.refreshStatus`, `vcs.pull`, `vcs.listRefs`, `vcs.getFileBaseline`,
+  `vcs.getFileStatuses`, `vcs.createRef`, `vcs.switchRef`, `vcs.init`, `vcs.removeWorktree`,
+  `review.getDiffPreview` and the `subscribeVcsStatus` stream are answered here (`vcs/`), with
+  the same JSON and errors as Node. Git runs as Node's `executeGit` runs it (30 s, a 1 MB cap,
+  the truncation marker, `GIT_CEILING_DIRECTORIES` for the cloud workspaces), each command the
+  leader of its own process group, killed with its children on a timeout. The gateway owns the
+  status broadcaster: one poller per folder at `automaticGitFetchInterval`, Node's caches and
+  backoff, events by fingerprint. Node tells it of the repositories it changes itself (the
+  stacked action, thread worktrees, checkpoints) over `gateway.subscribeVcsRefreshRequests`,
+  and answers the branch's PR over `gateway.vcsStatusPr`, from its source-control providers.
+  `git.runStackedAction` stays in Node, with the text generation and source control it needs.
+
 ### Why the Node child gets its own token
 
 The gateway gives Node a fresh random bootstrap token, never the app's. Only the gateway
@@ -115,6 +128,12 @@ scopes and disconnect.
 | `workspace/payload.uni`               | Payload fields with Effect's messages                          |
 | `workspace/node.uni`                  | Node's error causes and `path` functions                       |
 | `assets/access.uni`                   | Signed asset URLs, the favicon resolver, the asset route       |
+| `vcs/service.uni`                     | The VCS methods: payloads, routing, answers                    |
+| `vcs/git.uni`                         | Running git as `executeGit` does; `GitCommandError`            |
+| `vcs/status.uni`                      | Local and remote status, their caches, the upstream fetch      |
+| `vcs/broadcaster.uni`                 | Status pollers, events, the stream, Node's refresh feed        |
+| `vcs/refs.uni`                        | Refs, switch, create, pull, worktrees, init, baselines         |
+| `vcs/review.uni`                      | `review.getDiffPreview`                                        |
 | `proxy/child.uni`                     | Starting and stopping the Node child                           |
 | `proxy/forward.uni`                   | Forwarding HTTP requests                                       |
 | `proxy/routes.uni`                    | Request id mapping between the app and Node                    |
@@ -127,16 +146,16 @@ handler; a native HTTP route goes in `web/routes.uni`.
 ## Building
 
 You need a Uni compiler whose standard library has `http.listen(..., host)`,
-`Router.websocket_with_request`, the `watch`, `ignore` and `fuzzy` modules and
-`file.real_path` (uni-lang branch `vitre-std3`, which has `vitre-std` and `vitre-std2` in it;
-build it with `cargo build --release` in `compiler/`).
+`Router.websocket_with_request`, the `watch`, `ignore`, `fuzzy` and `diff` modules,
+`file.real_path` and process groups (uni-lang branch `slice4-std`, which has `vitre-std3` and
+the branches before it in it; build it with `cargo build --release` in `compiler/`).
 
 ```sh
 UNI=/path/to/uni-lang/compiler/target/release/uni apps/server-uni/scripts/build.sh
 # or from the repo root: UNI=... pnpm run build:server-uni
 ```
 
-This writes `apps/server-uni/build/vitre-server`, a release build of about 600 KB.
+This writes `apps/server-uni/build/vitre-server`, a release build of about 2 MB.
 
 ## Running
 
@@ -195,7 +214,14 @@ and not) made to Node alone and then to the gateway, from the same seeded git re
 plain folder, must give the same answers and leave the same files, (i) the asset URLs Node
 signed must be served by the gateway with the same status, headers and bytes, and (j) files
 written by hand must reach a `projects.subscribeWorkspaceChanges` subscriber, one chunk per
-Ack, nothing from `node_modules`; then (e) `scripts/shutdown_check.py`: SIGTERM to the gateway
+Ack, nothing from `node_modules`; then slice 4's `spike_vcs`, with a `gh` that fails first on
+`PATH`: (k) 100 VCS calls (status, refs, file statuses, baselines, diff previews, creating and
+switching refs, pull, init, worktree removal; valid and not) made to Node alone and then to
+the gateway, from the same seeded repositories (dirty, binary, renamed, behind, detached,
+diverged, linked worktrees, no commits, a plain folder; the remote a bare repository on disk),
+must give the same answers and leave the same refs, and (l) a `subscribeVcsStatus`
+subscriber must get the same snapshot, the working tree's change, and the commit and push that
+`git.runStackedAction` (forwarded) makes to the bare remote; then (e) `scripts/shutdown_check.py`: SIGTERM to the gateway
 alone, SIGTERM to its process group, and the Node child dying.
 
 ## Limits
@@ -212,6 +238,9 @@ alone, SIGTERM to its process group, and the Node child dying.
   merged) equal scores may come in another order. See docs/uni-sidecar.md, slice 3.
 - The file index is walked again in full after any change in its workspace (fff updates its
   own in place), and asset files are served whole, not streamed.
+- The VCS status reads are not coalesced: callers at the same moment each run git, where
+  Node's caches share one read. `.t3code/vcs.json` is not read (every repository is git). See
+  docs/uni-sidecar.md, slice 4.
 - Defects and errors whose text Effect makes from its own objects are close but not
   identical: a patch that fails `normalize` carries `{ message }` as its cause where Node
   serializes the whole `SchemaError`, and a `keybindings.json` that is not JSON gets the Uni

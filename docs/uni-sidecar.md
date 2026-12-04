@@ -190,18 +190,88 @@ What still differs from Node, and why:
 Left for later: fff's scan timeout (`WorkspaceSearchIndexScanTimedOut` after 15 s) is not
 reproduced, and the watcher, like Node's, takes one inotify watch per folder of a workspace.
 
-## Slice 4: VCS and git
+## Slice 4: VCS and git (done)
 
 `subscribeVcsStatus*`, `vcs.refreshStatus`, `vcs.pull`, `vcs.listRefs`, `vcs.getFileBaseline`,
-`vcs.getFileStatuses`, `vcs.createRef`, `vcs.switchRef`, `vcs.init`, `vcs.removeWorktree`,
-`git.runStackedAction*`, `review.getDiffPreview`.
+`vcs.getFileStatuses`, `vcs.createRef`, `vcs.switchRef`, `vcs.init`, `vcs.removeWorktree` and
+`review.getDiffPreview` (`apps/server-uni/vcs/`). `git.runStackedAction*` stays in Node (see
+the decisions below).
 
-Git through the `git` binary (status, refs, worktrees, pull, stacked commit-push-PR actions),
-the status broadcaster with its fetch interval, and diff previews.
+Git through the `git` binary as Node's `executeGit` runs it (status, refs, worktrees, pull,
+init, baselines), the status broadcaster with its fetch interval, and diff previews.
 
-Std gaps: a **unified-diff parser** (Node uses `@pierre/diffs`), with hunks, renames and
-binary files; process groups for long git commands that must be cancelled with their children
-(`process` cannot start a child in a new group or session).
+- Std work done for it (uni-lang branch `slice4-std`):
+  - Process groups: `cmd.new_process_group()` and `cmd.new_session()`, `child.kill_group()`,
+    `child.signal_group(n)`, `child.is_group_alive()` and `child.terminate(grace_ms)`, which
+    stops a leader with the rest of its group. Every git command the gateway runs is the leader
+    of its own group, killed with its children (credential helpers, hooks, `ssh`) on a timeout.
+  - An experimental **`diff`** module: `diff.patch(text)` and `diff.patches(text)` read what
+    `git diff`, `git show`, `git format-patch` and `diff -u` write (files, modes, renames and
+    copies with their similarity, object ids, binary files and `GIT binary patch` data, quoted
+    names, hunks with their section, lines without a newline at the end) and `to_text()`
+    writes it back as git does. Tested on real git output (`std_diff.uni`), and fuzzed
+    (`compiler/fuzz/targets/diff.uni`): reading never fails, and a patch written and read again
+    writes the same text. Computing a diff of two texts (U4) is not there yet; the types leave
+    room for it. The gateway's check program reads every preview it makes back with it.
+- Checked by `spike_vcs` in `apps/server-uni/scripts/integration.sh`: 100 calls made to Node
+  alone and to the gateway, from the same seeded repositories (a clone with edits, a binary
+  file, a staged rename, a deletion and untracked files; clean clones behind their remote; a
+  detached HEAD; a branch that diverged; three linked worktrees; a repository with no commits;
+  a plain folder and a missing one; the remote a bare repository on disk, every seeded commit
+  made at the same time so that object ids agree) give the same answers, `generatedAt` aside,
+  and leave the same refs, HEADs and worktrees: status, refs with their queries, kinds and
+  pages, file statuses, baselines (text, binary, renamed, deleted, untracked, escaping), diff
+  previews (with and without whitespace, against a branch, out of bounds), creating and
+  switching refs, pulling (pulled, up to date, detached, diverged, no upstream), init (new,
+  again, missing, `jj`, `unknown`) and removing worktrees (clean, dirty, forced), valid and
+  invalid payloads. A `subscribeVcsStatus` subscriber of either server gets the same snapshot,
+  then the working tree's change after `vcs.refreshStatus`; `git.runStackedAction`
+  (`commit_push`, forwarded) commits and pushes to the bare remote with the same progress
+  events, and the gateway's subscriber sees the clean, pushed branch through Node's refresh
+  feed. Nothing reaches GitHub: the remote is a path, and a `gh` that fails is first on `PATH`.
+
+Decisions:
+
+- **The gateway owns the status broadcaster.** Its pollers, one per folder, refcounted by
+  subscribers, fetch at `automaticGitFetchInterval` (0 is 30 s without a fetch) and back off
+  after failures as Node's do; local and remote changes are published by fingerprint, and the
+  1 s status caches, the 15 s (5 s after a failure) upstream fetch cache and the realpath keys
+  are Node's. Node's own broadcaster is idle, since no app subscribes to it.
+- **Node tells the gateway what it changes.** Node still changes repositories behind the
+  gateway's back: the stacked action, worktrees made for threads, checkpoints. Its
+  `VcsRefreshFeed` streams each refresh it would have done to `gateway.subscribeVcsRefreshRequests`,
+  and the gateway refreshes that folder for its subscribers. After a change of its own, the
+  gateway refreshes the folder forked, as Node does.
+- **The PR comes from Node.** The remote status's change request is asked of Node
+  (`gateway.vcsStatusPr`) with its source-control providers, their caches and the last PR
+  known, when a remote names a provider; with none, Node's lookup can only fail and keep the
+  PR it last knew, which is none.
+- **`git.runStackedAction` stays in Node.** Most of it is not git: commit messages, branch
+  names and PR titles and bodies come from text generation through the providers' small models,
+  the PR is opened through the source-control providers (`gh`, `glab`, Azure, Bitbucket) with
+  their change-request terms, and the completion toast is built from both. Those are slice 7's;
+  moving only the git half would split one action, with one progress stream, across two
+  processes. It moves with text generation and source control. Its refresh reaches the
+  gateway's subscribers through the feed above.
+- **Errors are Node's.** `GitCommandError`, `VcsProcessExitError` and the other tags carry the
+  same fields, lengths in UTF-16 units, and a `cause` as `Schema.Defect` writes an error: its
+  `name` and `message`.
+
+What still differs from Node, and why:
+
+- **`.t3code/vcs.json`** (a repository's choice of driver) is not read: every repository is
+  git, which is the only driver Node registers.
+- **No coalescing.** Node's caches share one read among callers that ask at once; the
+  gateway's do not, so two callers at the same moment run git twice. The answers are the same.
+- **Spawn failures.** A git that cannot start gives a `PlatformError` cause whose message is
+  the Uni runtime's, not Effect's.
+- **The last PR known** survives in Node when a repository's remotes stop naming a provider;
+  the gateway then shows none.
+- **Field order.** The gateway writes fields in their schema's order; the spike compares
+  answers as JSON values, not bytes.
+
+Left for later: `git.runStackedAction` (with slice 7), and `vcs.createWorktree`, which the app
+never calls (slice 8).
 
 ## Slice 5: terminals
 
@@ -284,8 +354,11 @@ that use them.
 | File watching (FSEvents, inotify): done in slice 2 (`watch`)                                               | 2, 3      |
 | Ignore rules and walking (`ignore`), a fuzzy matcher (`fuzzy`), `file.real_path`: done                     | 3         |
 | PTY, and async reads of a raw file descriptor                                                              | 5         |
-| Unified-diff parser                                                                                        | 4, 6      |
-| Child processes in a new process group or session                                                          | 4, 5, 6   |
+| Unified-diff parser (`diff`), child processes in a new process group or session: done in slice 4           | 4, 5, 6   |
+| Computing a diff of two texts (U4; `diff` reads and writes patches only)                                   | 6         |
+| Async functions taking views (`[str]`): they take `List<String>` today                                     | all       |
+| An `if` expression as the value of a branch of another `if`; tuple patterns in `if const`                  | all       |
+| A `Mutex` guard that lends its value (`lock()` copies it, so changes go through `mut self` methods)        | all       |
 | Streaming HTTP bodies: byte responses on the server (assets are sent whole), response bodies on the client | 3, 6      |
 | Generated contract types and decoders from `contracts.gen.json`                                            | 2 to 7    |
 | Listing the environment                                                                                    | 2b        |
