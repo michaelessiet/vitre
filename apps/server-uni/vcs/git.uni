@@ -1,0 +1,366 @@
+//! Running `git` as the Node server's `GitVcsDriverCore` runs it (`executeRaw` and
+//! `executeGit` in `apps/server/src/vcs/GitVcsDriverCore.ts`): in the folder asked about, with
+//! this program's environment, standard output and error read together up to a cap, 30 s at
+//! most, and its failures as the `GitCommandError` the app reads.
+//!
+//! A run gives `Out` or the error's JSON. The output is text as Node's `TextDecoder` reads it,
+//! with U+FFFD where it is not UTF-8. Past the cap (1,000,000 bytes unless set) a run fails,
+//! or, with `marker`, keeps what came first and says it was cut short. Each run leads a
+//! process group of its own, so that a timeout stops what git started too (ssh for a fetch).
+import json
+import os
+import path
+import process
+import time
+import workspace.node
+import workspace.payload as fields
+
+pub const DEFAULT_TIMEOUT_MS: i64 = 30000
+pub const DEFAULT_MAX_OUTPUT: i64 = 1000000
+
+/// What the runner needs to know of the server: the folder whose `cloud-workspaces` git must
+/// not search above (`managedWorkspaceGitEnv`).
+pub struct Git {
+    pub state_dir: String
+}
+
+/// How to run one command (`ExecuteGitOptions`).
+pub struct Options {
+    pub timeout_ms: i64 = DEFAULT_TIMEOUT_MS
+    pub max_output: i64 = DEFAULT_MAX_OUTPUT
+    /// Keep the first `max_output` bytes and go on, rather than fail (`appendTruncationMarker`).
+    pub marker: bool = false
+    /// A nonzero exit is an answer, not an error.
+    pub allow_nonzero: bool = false
+    /// The error's `detail` for a nonzero exit.
+    pub fallback: String? = None
+    /// More environment, after this program's own.
+    pub env: Map<String, String> = Map<String, String>.new()
+    /// `LC_ALL=C` (`executeGitWithStableDiagnostics`).
+    pub stable: bool = false
+    /// The folder to start git in when it is not `cwd`: the commands of `GitVcsDriver.ts`
+    /// start in the server's own folder and name `cwd` with `-C`.
+    pub spawn_cwd: String? = None
+}
+
+/// What a command gave.
+pub struct Out {
+    pub code: i64
+    pub stdout: String
+    pub stderr: String
+    pub stdout_truncated: bool
+    pub stderr_truncated: bool
+}
+
+/// A `GitCommandError` (`packages/contracts/src/git.ts`), in its fields' order.
+pub fn command_error(operation: str, cwd: str, argc: i64?, detail: str, exit_code: i64? = None, stdout_length: i64? = None, stderr_length: i64? = None, output_length: i64? = None, cause: json.Value? = None, command: str = "git"): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("GitCommandError"))
+    e.set("operation", json.text(operation))
+    e.set("command", json.text(command))
+    e.set("cwd", json.text(cwd))
+    if const n = argc {
+        e.set("argumentCount", json.int(n))
+    }
+    if const n = exit_code {
+        e.set("exitCode", json.int(n))
+    }
+    if const n = stdout_length {
+        e.set("stdoutLength", json.int(n))
+    }
+    if const n = stderr_length {
+        e.set("stderrLength", json.int(n))
+    }
+    if const n = output_length {
+        e.set("outputLength", json.int(n))
+    }
+    e.set("detail", json.text(detail))
+    if const c = cause {
+        e.set("cause", c.copy())
+    }
+    return e
+}
+
+fn text_field(e: json.Value, name: str): String {
+    return e.get(name).as_text() ?? "".copy()
+}
+
+/// A typed error as the `cause` of another: `Schema.Defect` writes an `Error` as its name and
+/// its message, each error class's message as `packages/contracts` gives it.
+pub fn defect(error: json.Value): json.Value {
+    const tag = error.get("_tag").as_text() ?? "Error".copy()
+    var message = text_field(error, "message")
+    if tag == "GitCommandError" {
+        message = "Git command failed in {text_field(error, "operation")} ({text_field(error, "cwd")}): {text_field(error, "detail")}"
+    } else if tag == "VcsUnsupportedOperationError" {
+        message = "VCS operation is unsupported for {text_field(error, "kind")} in {text_field(error, "operation")}: {text_field(error, "detail")}"
+    } else if tag == "VcsRepositoryDetectionError" {
+        message = "VCS repository detection failed in {text_field(error, "operation")}: {text_field(error, "cwd")} - {text_field(error, "detail")}"
+    }
+    var c = json.object()
+    c.set("name", json.text(tag))
+    c.set("message", json.text(message))
+    return c
+}
+
+/// The error for a command that ended with `out`, as `executeGit` writes it.
+pub fn exit_error(operation: str, cwd: str, argc: i64, detail: str, out: Out): json.Value {
+    return command_error(operation, cwd, Some(argc), detail, exit_code: Some(out.code), stdout_length: Some(fields.utf16_len(out.stdout)), stderr_length: Some(fields.utf16_len(out.stderr)))
+}
+
+/// Whether git said the folder is not in a repository.
+pub fn is_not_repository(stderr: str): bool {
+    return stderr.to_lower().contains("not a git repository")
+}
+
+/// `GIT_CEILING_DIRECTORIES` for a folder under `<state>/cloud-workspaces`, so that a
+/// workspace there does not find the repository that holds the app's state.
+pub fn ceiling(state_dir: str, cwd: str, existing: String?): String? {
+    if state_dir.len == 0 {
+        return None
+    }
+    const boundary = node.resolve(state_dir, "cloud-workspaces")
+    const rel = node.relative(boundary, node.resolve(cwd))
+    if rel == ".." || rel.starts_with("../") || path.is_absolute(rel) {
+        return None
+    }
+    if const e = existing {
+        if e.len > 0 {
+            for part in e.split(":") {
+                if part == boundary {
+                    return e.copy()
+                }
+            }
+            return "{e}:{boundary}"
+        }
+    }
+    return boundary
+}
+
+/// One stream, read to its end: the bytes kept, whether they were cut short, and the count
+/// that went past the cap when that fails the run.
+struct Captured {
+    stream: i64
+    bytes: List<u8>
+    truncated: bool
+    overflow: i64 = -1
+}
+
+async fn collect(p: process.Pipe, stream: i64, max: i64, marker: bool, done: Channel<Captured>) {
+    var bytes = List<u8>.new()
+    var truncated = false
+    while true {
+        const chunk = await p.read() ?? break
+        if chunk.len == 0 {
+            break
+        }
+        if truncated {
+            // Read on, so that git is not held up by a full pipe.
+            continue
+        }
+        const next = bytes.len + chunk.len
+        if next > max {
+            if !marker {
+                done.send(Captured { stream: stream, bytes: List<u8>.new(), truncated: false, overflow: next })
+                return
+            }
+            bytes.extend(chunk[0..max - bytes.len])
+            truncated = true
+            continue
+        }
+        bytes.extend(chunk)
+    }
+    done.send(Captured { stream: stream, bytes: bytes, truncated: truncated })
+}
+
+/// Runs `git args` in `cwd`.
+pub async fn run(g: Git, operation: str, cwd: str, args: List<String>, o: Options = Options {}): Result<Out, json.Value> {
+    const argc = args.len
+    var cmd = process.command("git", args).cwd(o.spawn_cwd ?? cwd.copy()).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).stderr(process.Stdio.Piped).new_process_group()
+    for name, value in o.env {
+        cmd = cmd.env(name, value)
+    }
+    if o.stable {
+        cmd = cmd.env("LC_ALL", "C")
+    }
+    var existing = os.env("GIT_CEILING_DIRECTORIES")
+    if const v = o.env.get("GIT_CEILING_DIRECTORIES") {
+        existing = Some(v.copy())
+    }
+    if const c = ceiling(g.state_dir, cwd, existing) {
+        cmd = cmd.env("GIT_CEILING_DIRECTORIES", c)
+    }
+    const child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(command_error(operation, cwd, Some(argc), "Failed to spawn Git process.", cause: Some(spawn_cause(e, cwd)))),
+    }
+    const done = Channel<Captured>.new()
+    collect(child.stdout.copy(), 0, o.max_output, o.marker, done).detach()
+    collect(child.stderr.copy(), 1, o.max_output, o.marker, done).detach()
+    const deadline = time.now_ms() + o.timeout_ms
+    var out = Captured { stream: 0, bytes: List<u8>.new(), truncated: false }
+    var err = Captured { stream: 1, bytes: List<u8>.new(), truncated: false }
+    var got = 0
+    var failure: json.Value? = None
+    while got < 2 && failure == None {
+        const left = deadline - time.now_ms()
+        if left <= 0 {
+            failure = Some(command_error(operation, cwd, Some(argc), "Git command timed out."))
+            break
+        }
+        select {
+            const c = await done.receive() => {
+                if const cap = c {
+                    if cap.overflow >= 0 {
+                        failure = Some(command_error(operation, cwd, Some(argc), "Git output exceeded {o.max_output} bytes and was truncated.", output_length: Some(cap.overflow)))
+                    } else if cap.stream == 0 {
+                        out = cap.copy()
+                    } else {
+                        err = cap.copy()
+                    }
+                    got += 1
+                }
+            }
+            await time.sleep(left) => {
+                failure = Some(command_error(operation, cwd, Some(argc), "Git command timed out."))
+            }
+        }
+    }
+    if const f = failure {
+        _ = child.kill_group()
+        _ = await child.wait()
+        return Err(f.copy())
+    }
+    const status = await child.wait()
+    var code = -1
+    if const s = status.ok() {
+        code = if s.signal != 0 { 128 + s.signal } else { s.code }
+    }
+    const result = Out { code: code, stdout: String.from_utf8_lossy(out.bytes), stderr: String.from_utf8_lossy(err.bytes), stdout_truncated: out.truncated, stderr_truncated: err.truncated }
+    if !o.allow_nonzero && code != 0 {
+        return Err(exit_error(operation, cwd, argc, o.fallback ?? "Git command exited with a non-zero status.".copy(), result))
+    }
+    return Ok(result)
+}
+
+/// The cause of a spawn that failed: Effect's `PlatformError` for the folder or the program.
+fn spawn_cause(e: Error, cwd: str): json.Value {
+    var c = json.object()
+    c.set("name", json.text("PlatformError"))
+    c.set("message", json.text(e.message))
+    return c
+}
+
+/// Standard output of a command that must succeed (`runGitStdout`).
+pub async fn stdout(g: Git, operation: str, cwd: str, args: List<String>, allow_nonzero: bool = false): Result<String, json.Value> {
+    const out = await run(g, operation, cwd, args, Options { allow_nonzero: allow_nonzero })?
+    return Ok(out.stdout)
+}
+
+/// Whether a command ends with status 0, failures of its own included as false.
+pub async fn succeeds(g: Git, operation: str, cwd: str, args: List<String>, timeout_ms: i64 = DEFAULT_TIMEOUT_MS): Result<bool, json.Value> {
+    const out = await run(g, operation, cwd, args, Options { allow_nonzero: true, timeout_ms: timeout_ms })?
+    return Ok(out.code == 0)
+}
+
+/// `readConfigValue`, any failure read as no value (`readConfigValueNullable`).
+pub async fn config_value(g: Git, cwd: str, key: str): String? {
+    const text = (await stdout(g, "GitVcsDriver.readConfigValue", cwd, ["config", "--get", key], true)).ok() ?? return None
+    const t = text.trim()
+    if t.len == 0 {
+        return None
+    }
+    return t.copy()
+}
+
+// ---- text as the Node server reads it
+
+/// `Number.parseInt(text, 10)` for the digits git writes: leading blanks, a sign, digits.
+pub fn parse_int(text: str): i64? {
+    const t = text.trim()
+    var i = 0
+    var negative = false
+    if i < t.len && (t[i] == 45 || t[i] == 43) {
+        negative = t[i] == 45
+        i += 1
+    }
+    var n = 0
+    var digits = 0
+    while i < t.len && t[i] >= 48 && t[i] <= 57 {
+        n = n * 10 + (t[i] - 48) as i64
+        i += 1
+        digits += 1
+    }
+    if digits == 0 {
+        return None
+    }
+    return if negative { -n } else { n }
+}
+
+/// The lines of text split at `\n`, a `\r` before it taken off (`split(/\r?\n/)`).
+pub fn lines_crlf(text: str): List<String> {
+    var out: List<String> = []
+    for line in text.split("\n") {
+        if line.ends_with("\r") {
+            out.push(line[0..line.len - 1].copy())
+        } else {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
+/// `text.trimEnd()`.
+pub fn trim_end(text: str): String {
+    var end = text.len
+    while end > 0 && is_space(text[end - 1]) {
+        end -= 1
+    }
+    return text[0..end].copy()
+}
+
+fn is_space(b: u8): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+/// Where `needle` last starts in `text`.
+pub fn find_last(text: str, needle: str): i64? {
+    if needle.len > text.len {
+        return None
+    }
+    var i = text.len - needle.len
+    while i >= 0 {
+        if text[i..i + needle.len] == needle {
+            return i
+        }
+        i -= 1
+    }
+    return None
+}
+
+test "a typed error as a cause is its name and message" {
+    const e = defect(command_error("Op.x", "/w", None, "it failed"))
+    assert e.to_json() == "\{\"name\":\"GitCommandError\",\"message\":\"Git command failed in Op.x (/w): it failed\"\}"
+}
+
+test "errors keep the fields Node gives them, in order" {
+    const e = command_error("GitVcsDriver.listRefs", "/w", Some(3), "Git branch listing failed.", exit_code: Some(128), stdout_length: Some(0), stderr_length: Some(5))
+    assert e.to_json() == "\{\"_tag\":\"GitCommandError\",\"operation\":\"GitVcsDriver.listRefs\",\"command\":\"git\",\"cwd\":\"/w\",\"argumentCount\":3,\"exitCode\":128,\"stdoutLength\":0,\"stderrLength\":5,\"detail\":\"Git branch listing failed.\"\}"
+    const route = command_error("GitWorkflowService.pullCurrentBranch", "/w", None, "Failed to resolve the VCS driver for this Git command.", command: "vcs-route")
+    assert route.get("command").as_text() == Some("vcs-route".copy()) && !route.has("argumentCount")
+}
+
+test "the ceiling is set below cloud-workspaces only" {
+    assert ceiling("/s", "/s/cloud-workspaces/a", None) == Some("/s/cloud-workspaces".copy())
+    assert ceiling("/s", "/s/cloud-workspaces", None) == Some("/s/cloud-workspaces".copy())
+    assert ceiling("/s", "/home/w", None) == None
+    assert ceiling("/s", "/s/cloud-workspaces/a", Some("/x".copy())) == Some("/x:/s/cloud-workspaces".copy())
+    assert ceiling("/s", "/s/cloud-workspaces/a", Some("/s/cloud-workspaces".copy())) == Some("/s/cloud-workspaces".copy())
+}
+
+test "numbers and lines read as JavaScript reads them" {
+    assert parse_int(" 12\n") == Some(12) && parse_int("-3") == Some(-3) && parse_int("x") == None && parse_int("7abc") == Some(7)
+    assert lines_crlf("a\r\nb\n") == ["a".copy(), "b".copy(), "".copy()]
+    assert trim_end("a b \n\n") == "a b"
+    assert find_last("a/b/c", "/") == Some(3) && find_last("abc", "x") == None
+}

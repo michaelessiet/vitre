@@ -1,0 +1,826 @@
+//! A repository's status as the Node server reads it: the local part (branch, changed files,
+//! the hosting provider) and the remote part (upstream, ahead and behind, the change request),
+//! each kept a second (`GitManager.localStatus` and `remoteStatus` in
+//! `apps/server/src/git/GitManager.ts`, `readStatusDetailsLocal` and `readStatusDetailsRemote`
+//! in `apps/server/src/vcs/GitVcsDriverCore.ts`).
+//!
+//! Before the remote part is read the upstream's remote is fetched, at most every 15 s per
+//! repository and remote (5 s after a fetch that failed), quietly and with every prompt off.
+//! The change request is looked up by the Node server, which has the hosting providers
+//! (`gateway.vcsStatusPr`), for a branch whose remote has a provider.
+import json
+import path
+import rpc.link
+import rpc.link.{Link}
+import time
+import vcs.git
+import vcs.git.{Git, Options, Out}
+import workspace.collate
+import workspace.node
+import url
+
+const CACHE_MS: i64 = 1000
+const FETCH_INTERVAL_MS: i64 = 15000
+const FETCH_FAILURE_MS: i64 = 5000
+const FETCH_TIMEOUT_MS: i64 = 5000
+
+struct Entry {
+    expires: i64
+    value: json.Value
+}
+
+/// The status caches. Copies share them.
+pub struct Status {
+    pub git: Git
+    local: Mutex<Map<String, Entry>>
+    remote: Mutex<Map<String, Entry>>
+    /// When each repository's remote may be fetched again, by `<common dir>\0<remote>`.
+    fetched: Mutex<Map<String, i64>>
+    /// Folders whose next change request lookup skips the Node server's cache.
+    pr_stale: Mutex<Set<String>>
+
+    /// `GitManager.invalidateLocalStatus`.
+    pub fn invalidate_local(self, key: str) {
+        _ = self.local.lock().remove(key)
+    }
+
+    /// `GitManager.invalidateRemoteStatus`.
+    pub fn invalidate_remote(self, key: str) {
+        _ = self.remote.lock().remove(key)
+    }
+
+    /// `GitManager.invalidateStatus`: both parts, and the change request's cache.
+    pub fn invalidate(self, key: str) {
+        self.invalidate_local(key)
+        self.invalidate_remote(key)
+        _ = self.pr_stale.lock().insert(key.copy())
+    }
+
+    fn cached(self, remote: bool, key: str): json.Value? {
+        const now = time.now_ms()
+        const m = if remote { self.remote.lock().copy() } else { self.local.lock().copy() }
+        if const e = m.get(key) {
+            if e.expires > now {
+                return e.value.copy()
+            }
+        }
+        return None
+    }
+
+    fn keep(self, remote: bool, key: str, value: json.Value) {
+        const e = Entry { expires: time.now_ms() + CACHE_MS, value: value.copy() }
+        if remote {
+            self.remote.lock()[key.copy()] = e
+        } else {
+            self.local.lock()[key.copy()] = e
+        }
+    }
+}
+
+pub fn new(g: Git): Status {
+    return Status {
+        git: g.copy(),
+        local: Mutex.new(Map<String, Entry>.new()),
+        remote: Mutex.new(Map<String, Entry>.new()),
+        fetched: Mutex.new(Map<String, i64>.new()),
+        pr_stale: Mutex.new(Set<String>.new()),
+    }
+}
+
+/// The key of a folder's status: its real path, or the path as given when it has none.
+pub async fn key_of(cwd: str): String {
+    const c = cwd.copy()
+    return await spawn(() => node.real_path(c).ok() ?? c.copy())
+}
+
+/// `VcsDriverRegistry.detect` for git: whether the folder is inside a work tree, asked as
+/// `GitVcsDriver.ts` asks it, from the server's own folder with `-C`.
+pub async fn is_repository(g: Git, cwd: str): Result<bool, json.Value> {
+    const here = await spawn(() => node.resolve("."))
+    const out = await git.run(g, "GitVcsDriver.isInsideWorkTree", cwd, ["-C", cwd.copy(), "rev-parse", "--is-inside-work-tree"], Options { allow_nonzero: true, timeout_ms: 5000, max_output: 4096, spawn_cwd: Some(here) })?
+    return Ok(out.code == 0 && out.stdout.trim() == "true")
+}
+
+// ---- the local part
+
+/// `nonRepositoryLocalStatus`.
+pub fn non_repository_local(): json.Value {
+    var v = json.object()
+    v.set("isRepo", json.boolean(false))
+    v.set("hasPrimaryRemote", json.boolean(false))
+    v.set("isDefaultRef", json.boolean(false))
+    v.set("refName", json.Value.Null)
+    v.set("hasWorkingTreeChanges", json.boolean(false))
+    v.set("workingTree", working_tree([], 0, 0))
+    return v
+}
+
+pub struct FileStat {
+    pub path: String
+    pub insertions: i64
+    pub deletions: i64
+}
+
+fn working_tree(files: [FileStat], insertions: i64, deletions: i64): json.Value {
+    var list = json.array()
+    for f in files {
+        var e = json.object()
+        e.set("path", json.text(f.path))
+        e.set("insertions", json.int(f.insertions))
+        e.set("deletions", json.int(f.deletions))
+        list.push(e)
+    }
+    var w = json.object()
+    w.set("files", list)
+    w.set("insertions", json.int(insertions))
+    w.set("deletions", json.int(deletions))
+    return w
+}
+
+/// `parseNumstatEntries`: a rename's path is what follows ` => `.
+pub fn numstat(stdout: str): List<FileStat> {
+    var out: List<FileStat> = []
+    for line in git.lines_crlf(stdout) {
+        if line.trim().len == 0 {
+            continue
+        }
+        var parts: List<String> = []
+        for p in line.split("\t") {
+            parts.push(p.copy())
+        }
+        var raw = String.new()
+        if parts.len > 3 {
+            raw = parts[parts.len - 1].trim().copy()
+        } else if parts.len == 3 {
+            raw = parts[2].trim().copy()
+        }
+        if raw.len == 0 {
+            continue
+        }
+        var p = raw.copy()
+        if const arrow = raw.find(" => ") {
+            const after = raw[arrow + 4..raw.len].trim()
+            if after.len > 0 {
+                p = after.copy()
+            }
+        }
+        const added = if parts.len > 0 { git.parse_int(parts[0]) ?? 0 } else { 0 }
+        const deleted = if parts.len > 1 { git.parse_int(parts[1]) ?? 0 } else { 0 }
+        out.push(FileStat { path: p, insertions: added, deletions: deleted })
+    }
+    return out
+}
+
+/// `parsePorcelainPath`: the path of a `git status --porcelain=2` line that is a change.
+pub fn porcelain_path(line: str): String? {
+    if line.starts_with("? ") || line.starts_with("! ") {
+        const simple = line[2..line.len].trim()
+        return if simple.len > 0 { Some(simple.copy()) } else { None }
+    }
+    if !(line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ")) {
+        return None
+    }
+    if const tab = line.find("\t") {
+        const rest = line[tab + 1..line.len]
+        var first = rest.copy()
+        if const t2 = rest.find("\t") {
+            first = rest[0..t2].copy()
+        }
+        const f = first.trim()
+        return if f.len > 0 { Some(f.copy()) } else { None }
+    }
+    var last = String.new()
+    for w in line.trim().split(" ") {
+        if w.len > 0 {
+            last = w.copy()
+        }
+    }
+    return if last.len > 0 { Some(last) } else { None }
+}
+
+/// What `readStatusDetailsLocal` finds that the local status and a pull use. (Its ahead
+/// counts, which neither shows, are not counted.)
+pub struct Local {
+    pub is_repo: bool
+    pub has_origin: bool = false
+    pub is_default: bool = false
+    pub branch: String? = None
+    pub upstream_ref: String? = None
+    pub has_changes: bool = false
+    pub files: List<FileStat> = List<FileStat>.new()
+    pub insertions: i64 = 0
+    pub deletions: i64 = 0
+}
+
+/// `GitVcsDriver.statusDetails`: the upstream's remote fetched when due, then the local part.
+pub async fn details(s: Status, cwd: str): Result<Local, json.Value> {
+    await fetch_if_stale(s, cwd)
+    return await local_details(s.git, cwd)
+}
+
+/// `readStatusDetailsLocal`, without the upstream fetch (`statusDetailsLocal`).
+pub async fn local_details(g: Git, cwd: str): Result<Local, json.Value> {
+    const args: List<String> = ["status", "--porcelain=2", "--branch"]
+    const status = match await git.run(g, "GitVcsDriver.statusDetails.status", cwd, args.copy(), Options { allow_nonzero: true, stable: true }) {
+        Ok(o) => o,
+        Err(e) => {
+            // A folder that is not there is not a repository.
+            if e.get("detail").as_text() == Some("Failed to spawn Git process.".copy()) {
+                return Ok(Local { is_repo: false })
+            }
+            return Err(e)
+        }
+    }
+    if status.code != 0 {
+        if git.is_not_repository(status.stderr) {
+            return Ok(Local { is_repo: false })
+        }
+        return Err(git.exit_error("GitVcsDriver.statusDetails.status", cwd, 3, "Git status failed.", status))
+    }
+    const unstaged_t = git.stdout(g, "GitVcsDriver.statusDetails.unstagedNumstat", cwd, ["diff", "--numstat"])
+    const staged_t = git.stdout(g, "GitVcsDriver.statusDetails.stagedNumstat", cwd, ["diff", "--cached", "--numstat"])
+    const default_t = git.run(g, "GitVcsDriver.statusDetails.defaultRef", cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"], Options { allow_nonzero: true })
+    const origin_t = git.succeeds(g, "GitVcsDriver.originRemoteExists", cwd, ["remote", "get-url", "origin"])
+    const unstaged = (await unstaged_t)?
+    const staged = (await staged_t)?
+    const default_ref = (await default_t)?
+    const has_origin = (await origin_t).ok() ?? false
+    var default_branch: String? = None
+    if default_ref.code == 0 {
+        var d = default_ref.stdout.trim().copy()
+        if d.starts_with("refs/remotes/origin/") {
+            d = d[20..d.len].copy()
+        }
+        default_branch = Some(d)
+    }
+    var out = Local { is_repo: true, has_origin: has_origin }
+    var without_numstat: List<String> = []
+    var seen = Set<String>.new()
+    for line in git.lines_crlf(status.stdout) {
+        if line.starts_with("# branch.head ") {
+            const value = line[14..line.len].trim()
+            out.branch = if value.starts_with("(") { None } else { Some(value.copy()) }
+            continue
+        }
+        if line.starts_with("# branch.upstream ") {
+            const value = line[18..line.len].trim()
+            out.upstream_ref = if value.len > 0 { Some(value.copy()) } else { None }
+            continue
+        }
+        if line.starts_with("# branch.") {
+            continue
+        }
+        if line.trim().len > 0 && !line.starts_with("#") {
+            out.has_changes = true
+            if const p = porcelain_path(line) {
+                if seen.insert(p.copy()) {
+                    without_numstat.push(p)
+                }
+            }
+        }
+    }
+    if const b = out.branch {
+        out.is_default = if const d = default_branch { b == d } else { b == "main" || b == "master" }
+    }
+    // Staged then unstaged, each file once, its counts added up.
+    var order: List<String> = []
+    var stats = Map<String, FileStat>.new()
+    var entries = numstat(staged)
+    entries.extend(numstat(unstaged))
+    for e in entries {
+        if stats.contains(e.path) {
+            mut s = stats[e.path]
+            s.insertions += e.insertions
+            s.deletions += e.deletions
+        } else {
+            order.push(e.path.copy())
+            stats[e.path.copy()] = e.copy()
+        }
+    }
+    var files: List<FileStat> = []
+    for p in order {
+        const s = stats[p].copy()
+        out.insertions += s.insertions
+        out.deletions += s.deletions
+        files.push(s)
+    }
+    files.sort_by((a, b) => collate.compare(a.path, b.path) < 0)
+    for p in without_numstat {
+        if !stats.contains(p) {
+            files.push(FileStat { path: p.copy(), insertions: 0, deletions: 0 })
+        }
+    }
+    files.sort_by((a, b) => collate.compare(a.path, b.path) < 0)
+    out.files = files
+    return Ok(out)
+}
+
+/// `resolveHostingProvider`: the provider of the branch's remote, else of `origin`.
+pub async fn hosting_provider(g: Git, cwd: str, branch: String?): json.Value? {
+    var remote = "origin".copy()
+    if const b = branch {
+        remote = await git.config_value(g, cwd, "branch.{b}.remote") ?? "origin".copy()
+    }
+    var remote_url = await git.config_value(g, cwd, "remote.{remote}.url")
+    if remote_url == None {
+        remote_url = await git.config_value(g, cwd, "remote.origin.url")
+    }
+    const u = remote_url ?? return None
+    return provider_from_url(u)
+}
+
+/// `new URL(text).host`: the host with a port that is not the scheme's own; `None` where
+/// `URL` would throw or has no host.
+fn url_host(text: str): String? {
+    const u = url.parse(text).ok() ?? return None
+    if u.scheme.len == 0 || u.host.len == 0 {
+        return None
+    }
+    var host = if u.host.contains(":") { "[{u.host}]" } else { u.host.copy() }
+    if const p = u.port {
+        const default_port = if u.scheme == "http" || u.scheme == "ws" { 80 } else if u.scheme == "https" || u.scheme == "wss" { 443 } else if u.scheme == "ftp" { 21 } else { -1 }
+        if p != default_port {
+            host = "{host}:{p}"
+        }
+    }
+    return host.to_lower()
+}
+
+/// `detectSourceControlProviderFromRemoteUrl` (`packages/shared/src/sourceControl.ts`).
+pub fn provider_from_url(remote_url: str): json.Value? {
+    const trimmed = remote_url.trim()
+    if trimmed.len == 0 {
+        return None
+    }
+    var host = String.new()
+    if trimmed.starts_with("git@") {
+        const rest = trimmed[4..trimmed.len]
+        var sep = -1
+        var i = 0
+        for b in rest.bytes() {
+            if b == 58 || b == 47 {
+                sep = i
+                break
+            }
+            i += 1
+        }
+        if sep <= 0 {
+            return None
+        }
+        host = rest[0..sep].to_lower()
+    } else {
+        host = url_host(trimmed) ?? return None
+    }
+    // `new URL("https://" + host).hostname`: without the port.
+    var hostname = host.copy()
+    if !hostname.starts_with("[") {
+        if const colon = hostname.find(":") {
+            hostname = hostname[0..colon].copy()
+        }
+    }
+    var kind = "unknown"
+    var name = host.copy()
+    if hostname == "github.com" || hostname.contains("github") {
+        kind = "github"
+        name = if hostname == "github.com" { "GitHub".copy() } else { "GitHub Self-Hosted".copy() }
+    } else if hostname == "gitlab.com" || hostname.contains("gitlab") {
+        kind = "gitlab"
+        name = if hostname == "gitlab.com" { "GitLab".copy() } else { "GitLab Self-Hosted".copy() }
+    } else if hostname == "dev.azure.com" || hostname.ends_with(".visualstudio.com") {
+        kind = "azure-devops"
+        name = "Azure DevOps".copy()
+    } else if hostname == "bitbucket.org" || hostname.contains("bitbucket") {
+        kind = "bitbucket"
+        name = if hostname == "bitbucket.org" { "Bitbucket".copy() } else { "Bitbucket Self-Hosted".copy() }
+    }
+    var v = json.object()
+    v.set("kind", json.text(kind))
+    v.set("name", json.text(name))
+    v.set("baseUrl", json.text("https://{host}"))
+    return v
+}
+
+/// `readLocalStatus`: the local part for the app, in its schema's order.
+async fn read_local_status(g: Git, cwd: str): Result<json.Value, json.Value> {
+    const d = await local_details(g, cwd)?
+    if !d.is_repo {
+        return Ok(non_repository_local())
+    }
+    const provider = await hosting_provider(g, cwd, d.branch.copy())
+    var v = json.object()
+    v.set("isRepo", json.boolean(true))
+    if const p = provider {
+        v.set("sourceControlProvider", p.copy())
+    }
+    v.set("hasPrimaryRemote", json.boolean(d.has_origin))
+    v.set("isDefaultRef", json.boolean(d.is_default))
+    v.set("refName", if const b = d.branch { json.text(b) } else { json.Value.Null })
+    v.set("hasWorkingTreeChanges", json.boolean(d.has_changes))
+    v.set("workingTree", working_tree(d.files, d.insertions, d.deletions))
+    return Ok(v)
+}
+
+// ---- the remote part
+
+/// `parseRemoteNames`: longest first, so that `origin/x` is not read as remote `o`.
+fn remote_names(stdout: str): List<String> {
+    var names: List<String> = []
+    for line in stdout.split("\n") {
+        const n = line.trim()
+        if n.len > 0 {
+            names.push(n.copy())
+        }
+    }
+    names.sort_by((a, b) => a.len > b.len)
+    return names
+}
+
+pub struct Upstream {
+    pub upstream_ref: String
+    pub remote: String
+    pub branch: String
+}
+
+/// `parseRemoteRefWithRemoteNames`, else the first `/`.
+fn parse_upstream(upstream_ref: str, names: [String]): Upstream? {
+    const t = upstream_ref.trim()
+    if t.len == 0 {
+        return None
+    }
+    for n in names {
+        if t.starts_with("{n}/") {
+            const branch = t[n.len + 1..t.len].trim()
+            if branch.len == 0 {
+                break
+            }
+            return Upstream { upstream_ref: upstream_ref.copy(), remote: n.copy(), branch: branch.copy() }
+        }
+    }
+    const sep = upstream_ref.find("/") ?? return None
+    if sep <= 0 || sep == upstream_ref.len - 1 {
+        return None
+    }
+    const remote = upstream_ref[0..sep].trim()
+    const branch = upstream_ref[sep + 1..upstream_ref.len].trim()
+    if remote.len == 0 || branch.len == 0 {
+        return None
+    }
+    return Upstream { upstream_ref: upstream_ref.copy(), remote: remote.copy(), branch: branch.copy() }
+}
+
+/// `resolveCurrentUpstream`.
+pub async fn current_upstream(g: Git, cwd: str): Result<Upstream?, json.Value> {
+    const raw = await git.stdout(g, "GitVcsDriver.resolveCurrentUpstream", cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@\{upstream\}"], true)?
+    const upstream_ref = raw.trim()
+    if upstream_ref.len == 0 || upstream_ref == "@\{upstream\}" {
+        return Ok(None)
+    }
+    const names_text = (await git.stdout(g, "GitVcsDriver.listRemoteNames", cwd, ["remote"])).ok() ?? String.new()
+    return Ok(parse_upstream(upstream_ref, remote_names(names_text)))
+}
+
+/// `refreshStatusUpstreamIfStale`: fetches the upstream's remote when it has not been fetched
+/// for 15 s. Its failures are left out, as Node logs them and goes on.
+async fn fetch_if_stale(s: Status, cwd: str) {
+    const g = s.git.copy()
+    const up = match await current_upstream(g, cwd) {
+        Ok(u) => u.copy() ?? return,
+        Err(_) => return,
+    }
+    const common_raw = match await git.stdout(g, "GitVcsDriver.resolveGitCommonDir", cwd, ["rev-parse", "--git-common-dir"]) {
+        Ok(t) => t.trim().copy(),
+        Err(_) => return,
+    }
+    const common = if path.is_absolute(common_raw) { common_raw.copy() } else { node.resolve(cwd, common_raw) }
+    const key = "{common}\u{0}{up.remote}"
+    const now = time.now_ms()
+    if const until = s.fetched.lock().get(key).copy() {
+        if until > now {
+            return
+        }
+    }
+    const fetch_cwd = if path.base(common) == ".git" { path.dir(common).copy() } else { common.copy() }
+    var env = Map<String, String>.new()
+    env["GCM_INTERACTIVE"] = "never".copy()
+    env["GIT_ASKPASS"] = "".copy()
+    env["GIT_TERMINAL_PROMPT"] = "0".copy()
+    env["SSH_ASKPASS"] = "".copy()
+    env["SSH_ASKPASS_REQUIRE"] = "never".copy()
+    const r = await git.run(g, "GitVcsDriver.fetchRemoteForStatus", fetch_cwd, ["--git-dir", common.copy(), "fetch", "--quiet", "--no-tags", up.remote.copy()], Options { allow_nonzero: true, env: env, timeout_ms: FETCH_TIMEOUT_MS })
+    const wait = if r.is_ok() { FETCH_INTERVAL_MS } else { FETCH_FAILURE_MS }
+    s.fetched.lock()[key] = time.now_ms() + wait
+}
+
+/// `resolveDefaultBranchName`: what `refs/remotes/<remote>/HEAD` points at.
+async fn default_branch(g: Git, cwd: str, remote: str): Result<String?, json.Value> {
+    const out = await git.run(g, "GitVcsDriver.resolveDefaultBranchName", cwd, ["symbolic-ref", "refs/remotes/{remote}/HEAD"], Options { allow_nonzero: true })?
+    if out.code != 0 {
+        return Ok(None)
+    }
+    const t = out.stdout.trim()
+    const prefix = "refs/remotes/{remote}/"
+    if !t.starts_with(prefix) {
+        return Ok(None)
+    }
+    const name = t[prefix.len..t.len].trim()
+    return Ok(if name.len > 0 { Some(name.copy()) } else { None })
+}
+
+/// `resolvePrimaryRemoteName`: `origin`, else the first remote.
+pub async fn primary_remote(g: Git, cwd: str): String? {
+    if (await git.succeeds(g, "GitVcsDriver.originRemoteExists", cwd, ["remote", "get-url", "origin"])).ok() ?? false {
+        return "origin".copy()
+    }
+    const text = (await git.stdout(g, "GitVcsDriver.listRemoteNames", cwd, ["remote"])).ok() ?? return None
+    for line in text.split("\n") {
+        const n = line.trim()
+        if n.len > 0 {
+            return n.copy()
+        }
+    }
+    return None
+}
+
+/// `resolveBaseBranchForNoUpstream`: the branch's `gh-merge-base`, the primary remote's
+/// default branch, `main` or `master`, as a remote branch if there is one, else a local one.
+pub async fn base_branch(g: Git, cwd: str, branch: str): Result<String?, json.Value> {
+    const configured = (await git.stdout(g, "GitVcsDriver.resolveBaseBranchForNoUpstream.config", cwd, ["config", "--get", "branch.{branch}.gh-merge-base"], true)?).trim().copy()
+    const primary = await primary_remote(g, cwd)
+    var default_name: String? = None
+    if const p = primary {
+        default_name = await default_branch(g, cwd, p)?
+    }
+    var candidates: List<String> = []
+    if configured.len > 0 {
+        candidates.push(configured)
+    }
+    if const d = default_name {
+        candidates.push(d.copy())
+    }
+    candidates.push("main".copy())
+    candidates.push("master".copy())
+    for c in candidates {
+        var name = c.copy()
+        if name.starts_with("origin/") {
+            name = name[7..name.len].copy()
+        } else if const p = primary {
+            if p != "origin" && name.starts_with("{p}/") {
+                name = name[p.len + 1..name.len].copy()
+            }
+        }
+        if name.len == 0 || name == branch {
+            continue
+        }
+        if const p = primary {
+            if await git.succeeds(g, "GitVcsDriver.remoteBranchExists", cwd, ["show-ref", "--verify", "--quiet", "refs/remotes/{p}/{name}"])? {
+                return Ok(Some("{p}/{name}"))
+            }
+        }
+        if await git.succeeds(g, "GitVcsDriver.branchExists", cwd, ["show-ref", "--verify", "--quiet", "refs/heads/{name}"], timeout_ms: 5000)? {
+            return Ok(Some(name))
+        }
+    }
+    return Ok(None)
+}
+
+/// `computeAheadCountAgainstBase`, its failures read as 0.
+async fn ahead_of_base(g: Git, cwd: str, branch: str): i64 {
+    const base = match await base_branch(g, cwd, branch) {
+        Ok(b) => b.copy() ?? return 0,
+        Err(_) => return 0,
+    }
+    const out = match await git.run(g, "GitVcsDriver.computeAheadCountAgainstBase", cwd, ["rev-list", "--count", "{base}..HEAD"], Options { allow_nonzero: true }) {
+        Ok(o) => o,
+        Err(_) => return 0,
+    }
+    if out.code != 0 {
+        return 0
+    }
+    const n = git.parse_int(out.stdout) ?? 0
+    return if n > 0 { n } else { 0 }
+}
+
+/// What `readStatusDetailsRemote` finds.
+pub struct Remote {
+    pub is_repo: bool
+    pub is_default: bool = false
+    pub branch: String? = None
+    pub upstream_ref: String? = None
+    pub ahead: i64 = 0
+    pub behind: i64 = 0
+    pub ahead_of_default: i64 = 0
+}
+
+pub async fn read_remote_details(g: Git, cwd: str): Result<Remote, json.Value> {
+    const branch_out = match await git.run(g, "GitVcsDriver.statusDetailsRemote.branch", cwd, ["rev-parse", "--abbrev-ref", "HEAD"], Options { allow_nonzero: true, stable: true }) {
+        Ok(o) => o,
+        Err(e) => {
+            if e.get("detail").as_text() == Some("Failed to spawn Git process.".copy()) {
+                return Ok(Remote { is_repo: false })
+            }
+            return Err(e)
+        }
+    }
+    if branch_out.code != 0 {
+        if git.is_not_repository(branch_out.stderr) {
+            return Ok(Remote { is_repo: false })
+        }
+        return Err(git.exit_error("GitVcsDriver.statusDetailsRemote.branch", cwd, 3, "Git branch lookup failed.", branch_out))
+    }
+    const value = branch_out.stdout.trim()
+    var r = Remote { is_repo: true }
+    if value.len > 0 && value != "HEAD" {
+        r.branch = Some(value.copy())
+    }
+    const up = await current_upstream(g, cwd)?
+    if const u = up {
+        r.upstream_ref = Some(u.upstream_ref.copy())
+        const div = await git.run(g, "GitVcsDriver.statusDetailsRemote.divergence", cwd, ["rev-list", "--left-right", "--count", "HEAD...{u.upstream_ref}"], Options { allow_nonzero: true })?
+        if div.code == 0 {
+            var nums: List<i64> = []
+            for w in div.stdout.trim().replace("\t", " ").split(" ") {
+                if w.len > 0 {
+                    nums.push(git.parse_int(w) ?? 0)
+                }
+            }
+            if nums.len > 0 && nums[0] > 0 {
+                r.ahead = nums[0]
+            }
+            if nums.len > 1 && nums[1] > 0 {
+                r.behind = nums[1]
+            }
+        }
+    } else if const b = r.branch {
+        r.ahead = await ahead_of_base(g, cwd, b)
+    }
+    const d = await default_branch(g, cwd, "origin")?
+    if const b = r.branch {
+        r.is_default = if const name = d { b == name } else { b == "main" || b == "master" }
+        if !r.is_default {
+            r.ahead_of_default = if r.upstream_ref == None { r.ahead } else { await ahead_of_base(g, cwd, b) }
+        }
+    }
+    return Ok(r)
+}
+
+/// Whether a remote of `git remote -v` names a provider, as `selectProviderContext` asks: with
+/// none, Node's lookup fails and keeps the PR it last knew, which is none.
+async fn any_provider_remote(g: Git, cwd: str): bool {
+    const out = match await git.run(g, "GitVcsDriver.listRemotes", cwd, ["remote", "-v"], Options { timeout_ms: 5000, max_output: 65536, allow_nonzero: true }) {
+        Ok(o) => o,
+        Err(_) => return false,
+    }
+    if out.code != 0 {
+        return false
+    }
+    for line in out.stdout.split("\n") {
+        if const tab = line.find("\t") {
+            const rest = line[tab + 1..line.len].trim()
+            const u = if const sp = rest.find(" ") { rest[0..sp] } else { rest }
+            if const _ = provider_from_url(u) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// The change request of the branch, from the Node server; `null` without a remote that names a
+/// provider or a connection to ask on, or when it fails.
+async fn lookup_pr(s: Status, cwd: str, l: Link?): json.Value {
+    const ln = l ?? return json.Value.Null
+    if !(await any_provider_remote(s.git, cwd)) {
+        return json.Value.Null
+    }
+    const invalidate = s.pr_stale.lock().remove(cwd)
+    var payload = json.object()
+    payload.set("cwd", json.text(cwd))
+    payload.set("invalidate", json.boolean(invalidate))
+    return match await link.call(ln, "gateway.vcsStatusPr".copy(), payload.to_json()) {
+        Success(v) => v.get("pr"),
+        Failure(_) => json.Value.Null,
+    }
+}
+
+/// `readRemoteStatus`: the remote part, or `null` for a folder that is not a repository.
+async fn read_remote_status(s: Status, cwd: str, l: Link?): Result<json.Value, json.Value> {
+    const d = match await read_remote_details(s.git, cwd) {
+        Ok(d) => d,
+        Err(e) => {
+            if remote_not_repository(e) {
+                return Ok(json.Value.Null)
+            }
+            return Err(e)
+        }
+    }
+    if !d.is_repo {
+        return Ok(json.Value.Null)
+    }
+    const pr = if d.branch != None { await lookup_pr(s, cwd, l) } else { json.Value.Null }
+    var v = json.object()
+    v.set("hasUpstream", json.boolean(d.upstream_ref != None))
+    v.set("aheadCount", json.int(d.ahead))
+    v.set("behindCount", json.int(d.behind))
+    v.set("aheadOfDefaultCount", json.int(d.ahead_of_default))
+    v.set("pr", pr)
+    return Ok(v)
+}
+
+/// `isNotGitRepositoryError`: the error's message names no repository.
+fn remote_not_repository(e: json.Value): bool {
+    const detail = e.get("detail").as_text() ?? return false
+    return detail.to_lower().contains("not a git repository")
+}
+
+/// `GitWorkflowService.localStatus`, kept a second.
+pub async fn local_status(s: Status, key: str): Result<json.Value, json.Value> {
+    if const v = s.cached(false, key) {
+        return Ok(v)
+    }
+    if !(await is_repository(s.git, key)?) {
+        return Ok(non_repository_local())
+    }
+    const v = await read_local_status(s.git, key)?
+    s.keep(false, key, v)
+    return Ok(v)
+}
+
+/// `GitWorkflowService.remoteStatus`: kept a second, after a fetch of the upstream's remote
+/// when it is due; with `refresh_upstream` false, read afresh without fetching.
+pub async fn remote_status(s: Status, key: str, refresh_upstream: bool, l: Link?): Result<json.Value, json.Value> {
+    if !(await is_repository(s.git, key)?) {
+        return Ok(json.Value.Null)
+    }
+    if !refresh_upstream {
+        return await read_remote_status(s, key, l)
+    }
+    if const v = s.cached(true, key) {
+        return Ok(v)
+    }
+    await fetch_if_stale(s, key)
+    const v = await read_remote_status(s, key, l)?
+    s.keep(true, key, v)
+    return Ok(v)
+}
+
+/// `mergeGitStatusParts`: the two parts as one `VcsStatusResult`.
+pub fn merge(local: json.Value, remote: json.Value): json.Value {
+    var v = local.copy()
+    match remote {
+        Null => {
+            v.set("hasUpstream", json.boolean(false))
+            v.set("aheadCount", json.int(0))
+            v.set("behindCount", json.int(0))
+            v.set("aheadOfDefaultCount", json.int(0))
+            v.set("pr", json.Value.Null)
+        }
+        _ => {
+            for k in ["hasUpstream", "aheadCount", "behindCount", "aheadOfDefaultCount", "pr"] {
+                if remote.has(k) {
+                    v.set(k, remote.get(k))
+                }
+            }
+        }
+    }
+    return v
+}
+
+test "numstat lines give each file's counts, a rename under its new name" {
+    const files = numstat("3\t1\ta.txt\n-\t-\tbin.png\n0\t0\told.txt => new.txt\n2\t0\tsrc/\{a.ts => b.ts\}\n")
+    assert files.len == 4
+    assert files[0].path == "a.txt" && files[0].insertions == 3 && files[0].deletions == 1
+    assert files[1].path == "bin.png" && files[1].insertions == 0
+    assert files[2].path == "new.txt"
+    assert files[3].path == "b.ts\}"
+}
+
+test "porcelain lines name the path that changed" {
+    assert porcelain_path("? new file.txt") == Some("new file.txt".copy())
+    assert porcelain_path("1 .M N... 100644 100644 100644 abc abc a.txt") == Some("a.txt".copy())
+    assert porcelain_path("2 R. N... 100644 100644 100644 abc abc R100 new.txt\told.txt") == Some("old.txt".copy())
+    assert porcelain_path("# branch.oid abc") == None
+}
+
+test "providers are read from remote URLs as the app reads them" {
+    assert provider_from_url("git@github.com:o/r.git")!.to_json() == "\{\"kind\":\"github\",\"name\":\"GitHub\",\"baseUrl\":\"https://github.com\"\}"
+    assert provider_from_url("https://gitlab.example.com:8443/g/p")!.to_json() == "\{\"kind\":\"gitlab\",\"name\":\"GitLab Self-Hosted\",\"baseUrl\":\"https://gitlab.example.com:8443\"\}"
+    assert provider_from_url("https://dev.azure.com/o/p/_git/r")!.get("kind").as_text() == Some("azure-devops".copy())
+    assert provider_from_url("ssh://git@bitbucket.org/w/r.git")!.get("name").as_text() == Some("Bitbucket".copy())
+    assert provider_from_url("https://git.example.com/r")!.to_json() == "\{\"kind\":\"unknown\",\"name\":\"git.example.com\",\"baseUrl\":\"https://git.example.com\"\}"
+    assert provider_from_url("/srv/git/r.git") == None
+    assert provider_from_url("file:///srv/git/r.git") == None
+}
+
+test "upstreams split at the longest remote name" {
+    const names = remote_names("o\norigin\n")
+    assert names == ["origin".copy(), "o".copy()]
+    const u = parse_upstream("origin/feature/x", names)!
+    assert u.remote == "origin" && u.branch == "feature/x"
+    assert parse_upstream("up/main", [])!.remote == "up"
+}
+
+test "the parts merge into one status" {
+    const local = non_repository_local()
+    const merged = merge(local, json.Value.Null)
+    assert merged.to_json() == "\{\"isRepo\":false,\"hasPrimaryRemote\":false,\"isDefaultRef\":false,\"refName\":null,\"hasWorkingTreeChanges\":false,\"workingTree\":\{\"files\":[],\"insertions\":0,\"deletions\":0\},\"hasUpstream\":false,\"aheadCount\":0,\"behindCount\":0,\"aheadOfDefaultCount\":0,\"pr\":null\}"
+}

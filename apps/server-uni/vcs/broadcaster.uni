@@ -1,0 +1,443 @@
+//! The status streams, as the Node server's `VcsStatusBroadcaster` runs them
+//! (`apps/server/src/vcs/VcsStatusBroadcaster.ts`): the last status of each folder, kept with
+//! its JSON so that only a change is sent; one poller per folder followed, counted by its
+//! streams, which refreshes the remote part every `automaticGitFetchInterval` (30 s without a
+//! fetch when the setting is 0), backing off from 30 s to 15 minutes while it fails; and
+//! `subscribeVcsStatus`, a snapshot and then the changes of one folder.
+//!
+//! Code that only the Node server runs (a provider turn, a checkpoint, a stacked git action, a
+//! new worktree) asks for refreshes there. Each stream follows those requests on its
+//! connection (`gateway.subscribeVcsRefreshRequests`), and a request is applied once, by its
+//! sequence number, however many streams see it.
+import config.store.{Store, Reply}
+import json
+import rpc.envelope
+import rpc.link
+import rpc.link.{Link}
+import time
+import vcs.status
+import vcs.status.{Status}
+
+const DEFAULT_INTERVAL_MS: i64 = 30000
+const FAILURE_BASE_MS: i64 = 30000
+const FAILURE_MAX_MS: i64 = 900000
+
+/// A folder's last status: each part as it was sent, `None` until it is known. A remote part
+/// that is known may be JSON `null`.
+struct Cached {
+    local: json.Value? = None
+    local_json: String? = None
+    remote: json.Value? = None
+    remote_json: String? = None
+}
+
+struct Subscriber {
+    cwd: String
+    events: Channel<String>
+    link: Link
+}
+
+struct Poller {
+    count: i64
+    stop: Channel<bool>
+}
+
+struct Hub {
+    cache: Map<String, Cached> = Map<String, Cached>.new()
+    subscribers: Map<i64, Subscriber> = Map<i64, Subscriber>.new()
+    pollers: Map<String, Poller> = Map<String, Poller>.new()
+
+    fn publish(self, cwd: str, event: json.Value) {
+        const text = event.to_json()
+        for _, s in self.subscribers {
+            if s.cwd == cwd && !s.events.is_closed() {
+                s.events.send(text.copy())
+            }
+        }
+    }
+
+    /// A connection to ask the Node server on for the folder: one of its streams'.
+    fn link_for(self, cwd: str): Link? {
+        for _, s in self.subscribers {
+            if s.cwd == cwd {
+                return s.link.copy()
+            }
+        }
+        return None
+    }
+
+    fn entry(self, cwd: str): Cached {
+        return self.cache.get(cwd).copy() ?? Cached {}
+    }
+
+    /// Keeps a folder's local part, and sends it to its streams when it changed and `publish`.
+    fn keep_local(mut self, cwd: str, local: json.Value, publish: bool) {
+        const text = local.to_json()
+        var c = self.entry(cwd)
+        const changed = c.local_json != Some(text.copy())
+        c.local = Some(local.copy())
+        c.local_json = Some(text)
+        self.cache[cwd.copy()] = c
+        if publish && changed {
+            var ev = json.object()
+            ev.set("_tag", json.text("localUpdated"))
+            ev.set("local", local.copy())
+            self.publish(cwd, ev)
+        }
+    }
+
+    fn keep_remote(mut self, cwd: str, remote: json.Value, publish: bool) {
+        const text = remote.to_json()
+        var c = self.entry(cwd)
+        const changed = c.remote_json != Some(text.copy())
+        c.remote = Some(remote.copy())
+        c.remote_json = Some(text)
+        self.cache[cwd.copy()] = c
+        if publish && changed {
+            var ev = json.object()
+            ev.set("_tag", json.text("remoteUpdated"))
+            ev.set("remote", remote.copy())
+            self.publish(cwd, ev)
+        }
+    }
+
+    fn keep_both(mut self, cwd: str, local: json.Value, remote: json.Value, publish: bool) {
+        const lt = local.to_json()
+        const rt = remote.to_json()
+        const c = self.entry(cwd)
+        const changed = c.local_json != Some(lt.copy()) || c.remote_json != Some(rt.copy())
+        self.cache[cwd.copy()] = Cached { local: Some(local.copy()), local_json: Some(lt), remote: Some(remote.copy()), remote_json: Some(rt) }
+        if publish && changed {
+            var ev = json.object()
+            ev.set("_tag", json.text("snapshot"))
+            ev.set("local", local.copy())
+            ev.set("remote", remote.copy())
+            self.publish(cwd, ev)
+        }
+    }
+
+    /// Counts one more stream of the folder; the channel that stops a new poller.
+    fn retain(mut self, cwd: str): Channel<bool>? {
+        if self.pollers.contains(cwd) {
+            mut p = self.pollers[cwd]
+            p.count += 1
+            return None
+        }
+        const stop = Channel<bool>.new()
+        self.pollers[cwd.copy()] = Poller { count: 1, stop: stop }
+        return stop
+    }
+
+    /// Counts one stream fewer; the channel to close when it was the last.
+    fn release(mut self, cwd: str): Channel<bool>? {
+        if !self.pollers.contains(cwd) {
+            return None
+        }
+        if self.pollers[cwd].count > 1 {
+            mut p = self.pollers[cwd]
+            p.count -= 1
+            return None
+        }
+        if const p = self.pollers.remove(cwd) {
+            return p.stop
+        }
+        return None
+    }
+}
+
+/// The streams' shared state. Copies share it.
+pub struct Broadcaster {
+    pub status: Status
+    store: Store
+    hub: Mutex<Hub>
+    next_id: Atomic<i64>
+    /// The sequence number of the last refresh request applied.
+    applied: Atomic<i64>
+
+    fn keep_local(self, cwd: str, local: json.Value, publish: bool) {
+        self.hub.lock().keep_local(cwd, local, publish)
+    }
+
+    fn keep_remote(self, cwd: str, remote: json.Value, publish: bool) {
+        self.hub.lock().keep_remote(cwd, remote, publish)
+    }
+
+    fn keep_both(self, cwd: str, local: json.Value, remote: json.Value, publish: bool) {
+        self.hub.lock().keep_both(cwd, local, remote, publish)
+    }
+
+    fn cached(self, cwd: str): Cached? {
+        return self.hub.lock().cache.get(cwd).copy()
+    }
+
+    fn link_for(self, cwd: str): Link? {
+        return self.hub.lock().link_for(cwd)
+    }
+}
+
+pub fn new(s: Status, store: Store): Broadcaster {
+    return Broadcaster { status: s.copy(), store: store.copy(), hub: Mutex.new(Hub {}), next_id: Atomic.new(1), applied: Atomic.new(0) }
+}
+
+/// `refreshLocalStatus`: the local part read afresh, sent if it changed.
+pub async fn refresh_local(b: Broadcaster, key: String): Result<json.Value, json.Value> {
+    b.status.invalidate_local(key)
+    const local = await status.local_status(b.status, key)?
+    b.keep_local(key, local, true)
+    return Ok(local)
+}
+
+/// `refreshStatus` (`vcs.refreshStatus`, and after a change the gateway made): both parts read
+/// afresh, the change request too, and a snapshot sent if either changed.
+pub async fn refresh(b: Broadcaster, key: String, l: Link?): Result<json.Value, json.Value> {
+    b.status.invalidate(key)
+    const lt = status.local_status(b.status, key)
+    const rt = status.remote_status(b.status, key, true, l.copy())
+    const lr = await lt
+    const rr = await rt
+    const local = lr?
+    const remote = rr?
+    b.keep_both(key, local, remote, true)
+    return Ok(status.merge(local, remote))
+}
+
+/// `refreshStatus` for a change made here, its failure left out: forked, as the Node server's
+/// `refreshGitStatus` is.
+pub async fn refresh_after_change(b: Broadcaster, own cwd: String, l: Link) {
+    const key = await status.key_of(cwd)
+    _ = await refresh(b, key, Some(l.copy()))
+}
+
+/// `refreshRemoteStatus`.
+async fn refresh_remote(b: Broadcaster, key: str, refresh_upstream: bool): Result<void, json.Value> {
+    if refresh_upstream {
+        b.status.invalidate_remote(key)
+    }
+    const remote = await status.remote_status(b.status, key, refresh_upstream, b.link_for(key))?
+    b.keep_remote(key, remote, true)
+}
+
+/// `automaticGitFetchInterval` from the settings, in milliseconds.
+async fn interval(b: Broadcaster): i64 {
+    const s = b.store.copy()
+    const r = await spawn(() => s.client_settings())
+    return match r {
+        Value(v) => v.get("automaticGitFetchInterval").as_int() ?? DEFAULT_INTERVAL_MS,
+        Failure(_) => DEFAULT_INTERVAL_MS,
+    }
+}
+
+/// `remoteRefreshFailureDelay`.
+pub fn failure_delay(failures: i64, interval_ms: i64): i64 {
+    var backoff = FAILURE_BASE_MS
+    var i = 1
+    while i < failures && backoff < FAILURE_MAX_MS {
+        backoff *= 2
+        i += 1
+    }
+    if backoff > FAILURE_MAX_MS {
+        backoff = FAILURE_MAX_MS
+    }
+    return if interval_ms > backoff { interval_ms } else { backoff }
+}
+
+/// Waits `ms`, or until the poller is stopped; whether it was stopped.
+async fn sleep_or_stop(stop: Channel<bool>, ms: i64): bool {
+    select {
+        _ = await stop.receive() => return true
+        await time.sleep(ms) => return false
+    }
+}
+
+/// `makeRemoteRefreshLoop`: the remote part of one folder, refreshed while it is followed.
+async fn poll(b: Broadcaster, key: String, refresh_now: bool, stop: Channel<bool>) {
+    var failures = 0
+    var needs_initial = refresh_now
+    if !refresh_now {
+        const configured = await interval(b)
+        if await sleep_or_stop(stop, if configured == 0 { DEFAULT_INTERVAL_MS } else { configured }) {
+            return
+        }
+    }
+    while true {
+        const configured = await interval(b)
+        const active = if configured == 0 { DEFAULT_INTERVAL_MS } else { configured }
+        var delay = active
+        if !(configured == 0 && !needs_initial) {
+            match await refresh_remote(b, key, configured != 0) {
+                Ok(_) => {
+                    needs_initial = false
+                    failures = 0
+                }
+                Err(e) => {
+                    failures += 1
+                    delay = failure_delay(failures, active)
+                    eprint("[uni-gateway] VCS remote status refresh failed ({e.get("_tag").as_text() ?? "".copy()} in {e.get("operation").as_text() ?? "".copy()}), next in {delay} ms")
+                }
+            }
+        }
+        if await sleep_or_stop(stop, delay) {
+            return
+        }
+    }
+}
+
+async fn retain_poller(b: Broadcaster, key: str, refresh_now: bool) {
+    if const stop = b.hub.lock().retain(key) {
+        poll(b.copy(), key.copy(), refresh_now, stop).detach()
+    }
+}
+
+fn release_poller(b: Broadcaster, key: str) {
+    if const stop = b.hub.lock().release(key) {
+        stop.close()
+    }
+}
+
+/// Applies a refresh request from the Node server, once.
+async fn apply_request(b: Broadcaster, request: json.Value, l: Link) {
+    const sequence = request.get("sequence").as_int() ?? return
+    const cwd = request.get("cwd").as_text() ?? return
+    const scope = request.get("scope").as_text() ?? return
+    if b.applied.fetch_max(sequence) >= sequence {
+        return
+    }
+    if scope == "local" {
+        ignore_local(b.copy(), cwd.copy()).detach()
+    } else {
+        refresh_after_change(b.copy(), cwd.copy(), l.copy()).detach()
+    }
+}
+
+async fn ignore_local(b: Broadcaster, own key: String) {
+    _ = await refresh_local(b, key)
+}
+
+fn interrupt_exit(): json.Value {
+    var reason = json.object()
+    reason.set("_tag", json.text("Interrupt"))
+    reason.set("fiberId", json.int(0))
+    var cause = json.array()
+    cause.push(reason)
+    var exit = json.object()
+    exit.set("_tag", json.text("Failure"))
+    exit.set("cause", cause)
+    return exit
+}
+
+/// `subscribeVcsStatus`: a snapshot of the folder, then its changes, one chunk per Ack.
+pub async fn stream(b: Broadcaster, l: Link, own id: String, cwd: String) {
+    const key = await status.key_of(cwd)
+    const sub = b.next_id.fetch_add(1)
+    const events = Channel<String>.new()
+    b.hub.lock().subscribers[sub] = Subscriber { cwd: key.copy(), events: events, link: l.copy() }
+    var initial_local = json.Value.Null
+    var initial_remote = json.Value.Null
+    var refresh_now = true
+    var have_local = false
+    if const c = b.cached(key) {
+        if const local = c.local {
+            initial_local = local.copy()
+            have_local = true
+        }
+        if const remote = c.remote {
+            initial_remote = remote.copy()
+            refresh_now = false
+        }
+    }
+    if !have_local {
+        match await status.local_status(b.status, key) {
+            Ok(local) => {
+                b.keep_local(key, local, false)
+                initial_local = local.copy()
+            }
+            Err(e) => {
+                if const s = b.hub.lock().subscribers.remove(sub) {
+                    s.events.close()
+                }
+                l.send(envelope.exit_failure(id, e.copy()))
+                return
+            }
+        }
+        // A remote part that came in meanwhile is the snapshot's.
+        if const c = b.cached(key) {
+            if const remote = c.remote {
+                initial_remote = remote.copy()
+                refresh_now = false
+            }
+        }
+    }
+    await retain_poller(b, key, refresh_now)
+    const controls = l.open_stream(id)
+    const (up_id, first_feed) = l.request("gateway.subscribeVcsRefreshRequests", "\{\}")
+    var feed = first_feed
+    var feed_open = true
+    var queue = json.array()
+    var snapshot = json.object()
+    snapshot.set("_tag", json.text("snapshot"))
+    snapshot.set("local", initial_local)
+    snapshot.set("remote", initial_remote)
+    queue.push(snapshot)
+    var waiting_ack = false
+    while true {
+        if !waiting_ack && queue.len() > 0 {
+            l.send(link.chunk_frame(id, queue))
+            queue = json.array()
+            waiting_ack = true
+        }
+        select {
+            const e = await events.receive() => {
+                const text = e ?? break
+                if const ev = json.parse(text).ok() {
+                    queue.push(ev)
+                }
+            }
+            const m = await feed.receive() => {
+                if const text = m {
+                    if const msg = json.parse(text).ok() {
+                        const tag = msg.get("_tag").as_text() ?? "".copy()
+                        if tag == "Chunk" {
+                            l.control_upstream(up_id, false)
+                            const values = msg.get("values")
+                            for i in 0..values.len() {
+                                await apply_request(b, values.at(i), l)
+                            }
+                        }
+                    }
+                } else {
+                    // The Node server ended the feed (or has none): the stream goes on without it,
+                    // on a channel that stays quiet.
+                    feed_open = false
+                    feed = Channel<String>.new()
+                }
+            }
+            const c = await controls.receive() => {
+                if const interrupt = c {
+                    if interrupt {
+                        l.send(link.exit_frame(id, interrupt_exit()))
+                        break
+                    }
+                    waiting_ack = false
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if feed_open {
+        l.control_upstream(up_id, true)
+    }
+    if const s = b.hub.lock().subscribers.remove(sub) {
+        s.events.close()
+    }
+    release_poller(b, key)
+    l.close_stream(id)
+}
+
+test "failures back off from 30 s to 15 minutes, never below the interval" {
+    assert failure_delay(1, 30000) == 30000
+    assert failure_delay(2, 30000) == 60000
+    assert failure_delay(3, 30000) == 120000
+    assert failure_delay(10, 30000) == 900000
+    assert failure_delay(1, 120000) == 120000
+}

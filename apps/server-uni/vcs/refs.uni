@@ -1,0 +1,740 @@
+//! The VCS methods that read or change a repository's refs and files, as
+//! `apps/server/src/vcs/GitVcsDriverCore.ts` runs them: listing branches, creating and
+//! switching them, pulling, removing a worktree, starting a repository, and the baselines
+//! and statuses of files for the editor and the file explorer.
+import fs
+import json
+import vcs.git
+import vcs.git.{Git, Options, Out}
+import vcs.status
+import vcs.status.{Status}
+import workspace.collate
+import workspace.node
+import workspace.payload as fields
+
+const DEFAULT_LIMIT: i64 = 100
+const BASELINE_MAX_BYTES: i64 = 2097152
+const BINARY_SNIFF_CHARS: i64 = 8000
+const FILE_STATUS_LIMIT: i64 = 5000
+
+/// What `vcs.listRefs` asks for (`VcsListRefsInput`).
+pub struct ListInput {
+    pub cwd: String
+    pub query: String? = None
+    pub cursor: i64 = 0
+    pub include_matching_remote: bool = false
+    pub kind: String = "all"
+    pub limit: i64 = DEFAULT_LIMIT
+}
+
+/// One ref (`VcsRef`).
+pub struct Ref {
+    pub name: String
+    pub remote: bool
+    pub remote_name: String? = None
+    pub current: bool = false
+    pub is_default: bool = false
+    pub worktree: String? = None
+    pub last_commit: i64 = 0
+
+    fn to_json(self): json.Value {
+        var v = json.object()
+        v.set("name", json.text(self.name))
+        v.set("isRemote", json.boolean(self.remote))
+        if const r = self.remote_name {
+            v.set("remoteName", json.text(r))
+        }
+        v.set("current", json.boolean(self.current))
+        v.set("isDefault", json.boolean(self.is_default))
+        v.set("worktreePath", if const w = self.worktree { json.text(w) } else { json.Value.Null })
+        return v
+    }
+
+    fn priority(self): i64 {
+        return if self.current { 0 } else if self.is_default { 1 } else { 2 }
+    }
+}
+
+/// `nonRepositoryListRefs`.
+pub fn non_repository_refs(): json.Value {
+    var v = json.object()
+    v.set("refs", json.array())
+    v.set("isRepo", json.boolean(false))
+    v.set("hasPrimaryRemote", json.boolean(false))
+    v.set("nextCursor", json.Value.Null)
+    v.set("totalCount", json.int(0))
+    return v
+}
+
+/// `parseBranchLine`: a line of `git branch`, without `* ` or `+ `; symbolic refs and a
+/// detached HEAD are left out.
+pub fn branch_line(line: str): (String, bool)? {
+    const t = line.trim()
+    if t.len == 0 {
+        return None
+    }
+    var name = t.copy()
+    if (t.starts_with("* ") || t.starts_with("+ ")) {
+        var i = 2
+        while i < t.len && (t[i] == 32 || t[i] == 9) {
+            i += 1
+        }
+        name = t[i..t.len].copy()
+    }
+    if name.contains(" -> ") || name.starts_with("(") {
+        return None
+    }
+    return (name, t.starts_with("* "))
+}
+
+/// `readBranchRecency`: each branch's last commit time.
+async fn recency(g: Git, cwd: str): Map<String, i64> {
+    var out = Map<String, i64>.new()
+    const r = (await git.run(g, "GitVcsDriver.readBranchRecency", cwd, ["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", "refs/heads", "refs/remotes"], Options { timeout_ms: 15000, allow_nonzero: true })).ok() ?? return out
+    if r.code != 0 {
+        return out
+    }
+    for line in r.stdout.split("\n") {
+        if line.len == 0 {
+            continue
+        }
+        var name = line.copy()
+        var when = 0
+        if const tab = line.find("\t") {
+            name = line[0..tab].copy()
+            const rest = line[tab + 1..line.len]
+            var field = rest.copy()
+            if const t2 = rest.find("\t") {
+                field = rest[0..t2].copy()
+            }
+            when = git.parse_int(field) ?? 0
+        }
+        if name.len == 0 {
+            continue
+        }
+        out[name] = when
+    }
+    return out
+}
+
+/// Newest first, then by name.
+fn by_recency(a: Ref, b: Ref): bool {
+    if a.last_commit != b.last_commit {
+        return a.last_commit > b.last_commit
+    }
+    return collate.compare(a.name, b.name) < 0
+}
+
+/// `dedupeRemoteBranchesWithLocalMatches`: an `origin/x` is left out when `x` is local.
+fn dedupe(refs: [Ref]): List<Ref> {
+    var locals = Set<String>.new()
+    for r in refs {
+        if !r.remote {
+            _ = locals.insert(r.name.copy())
+        }
+    }
+    var out: List<Ref> = []
+    for r in refs {
+        if r.remote && r.remote_name == Some("origin".copy()) {
+            var hidden = false
+            // `deriveLocalBranchNameFromRemoteRef` and the name after `origin/`.
+            if const slash = r.name.find("/") {
+                if slash > 0 && slash < r.name.len - 1 && locals.contains(r.name[slash + 1..r.name.len]) {
+                    hidden = true
+                }
+            } else if locals.contains(r.name) {
+                hidden = true
+            }
+            if r.name.starts_with("origin/") && r.name.len > 7 && locals.contains(r.name[7..r.name.len]) {
+                hidden = true
+            }
+            if hidden {
+                continue
+            }
+        }
+        out.push(r.copy())
+    }
+    return out
+}
+
+async fn fallback_run(g: Git, operation: str, cwd: str, args: List<String>, timeout_ms: i64): Out {
+    return (await git.run(g, operation, cwd, args, Options { timeout_ms: timeout_ms, allow_nonzero: true })).ok() ?? Out { code: 1, stdout: String.new(), stderr: String.new(), stdout_truncated: false, stderr_truncated: false }
+}
+
+/// `vcs.listRefs`: local branches, then remote ones; the current branch and the default
+/// first, each kind newest first; a page of them.
+pub async fn list_refs(g: Git, input: ListInput): Result<json.Value, json.Value> {
+    const cwd = input.cwd.copy()
+    const recency_t = recency(g, cwd)
+    const local = match await git.run(g, "GitVcsDriver.listRefs.branchNoColor", cwd, ["branch", "--no-color", "--no-column"], Options { timeout_ms: 10000, allow_nonzero: true, stable: true }) {
+        Ok(o) => o,
+        Err(e) => {
+            if e.get("detail").as_text() == Some("Failed to spawn Git process.".copy()) {
+                return Ok(non_repository_refs())
+            }
+            return Err(e)
+        }
+    }
+    if local.code != 0 {
+        if git.is_not_repository(local.stderr.trim()) {
+            return Ok(non_repository_refs())
+        }
+        return Err(git.exit_error("GitVcsDriver.listRefs", cwd, 3, "Git branch listing failed.", local))
+    }
+    const default_t = fallback_run(g, "GitVcsDriver.listRefs.defaultRef", cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"], 5000)
+    const worktrees_t = fallback_run(g, "GitVcsDriver.listRefs.worktreeList", cwd, ["worktree", "list", "--porcelain"], 5000)
+    const remote_t = fallback_run(g, "GitVcsDriver.listRefs.remoteBranches", cwd, ["branch", "--no-color", "--no-column", "--remotes"], 10000)
+    const names_t = fallback_run(g, "GitVcsDriver.listRefs.remoteNames", cwd, ["remote"], 5000)
+    const default_ref = await default_t
+    const worktrees = await worktrees_t
+    const remote = await remote_t
+    const names_out = await names_t
+    const last = await recency_t
+    var names: List<String> = []
+    if names_out.code == 0 {
+        for line in names_out.stdout.split("\n") {
+            const n = line.trim()
+            if n.len > 0 {
+                names.push(n.copy())
+            }
+        }
+    }
+    const has_origin = names.contains("origin".copy())
+    names.sort_by((a, b) => a.len > b.len)
+    var default_branch: String? = None
+    if default_ref.code == 0 {
+        var d = default_ref.stdout.trim().copy()
+        if d.starts_with("refs/remotes/origin/") {
+            d = d[20..d.len].copy()
+        }
+        default_branch = Some(d)
+    }
+    // Branch to worktree, for worktrees whose folder is still there.
+    var worktree_of = Map<String, String>.new()
+    if worktrees.code == 0 {
+        var current: String? = None
+        for line in worktrees.stdout.split("\n") {
+            if line.starts_with("worktree ") {
+                const candidate = line[9..line.len].copy()
+                const c2 = candidate.copy()
+                const exists = await spawn(() => fs_exists(c2))
+                current = if exists { Some(candidate) } else { None }
+            } else if line.starts_with("branch refs/heads/") {
+                if const p = current {
+                    worktree_of[line[18..line.len].copy()] = p.copy()
+                }
+            } else if line == "" {
+                current = None
+            }
+        }
+    }
+    var locals: List<Ref> = []
+    for line in local.stdout.split("\n") {
+        if const bl = branch_line(line) {
+            const name = bl.0.copy()
+            const current = bl.1
+            const is_default = if const d = default_branch { name == d } else { false }
+            const w = worktree_of.get(name).copy()
+            locals.push(Ref { name: name.copy(), remote: false, current: current, is_default: is_default, worktree: w, last_commit: last.get(name).copy() ?? 0 })
+        }
+    }
+    locals.sort_by((a, b) => if a.priority() != b.priority() { a.priority() < b.priority() } else { by_recency(a, b) })
+    var remotes: List<Ref> = []
+    if remote.code == 0 {
+        for line in remote.stdout.split("\n") {
+            if const bl = branch_line(line) {
+                const name = bl.0.copy()
+                var r = Ref { name: name.copy(), remote: true, last_commit: last.get(name).copy() ?? 0 }
+                for n in names {
+                    if name.starts_with("{n}/") {
+                        if name.len > n.len + 1 && name[n.len + 1..name.len].trim().len > 0 {
+                            r.remote_name = Some(n.copy())
+                            const branch = name[n.len + 1..name.len].trim()
+                            if const d = default_branch {
+                                r.is_default = n == "origin" && branch == d
+                            }
+                        }
+                        break
+                    }
+                }
+                remotes.push(r)
+            }
+        }
+        remotes.sort_by((a, b) => by_recency(a, b))
+    }
+    var combined = locals.copy()
+    combined.extend(remotes)
+    if !input.include_matching_remote {
+        combined = dedupe(combined)
+    }
+    combined.sort_by((a, b) => a.priority() < b.priority())
+    var matching: List<Ref> = []
+    const q = if const qq = input.query { qq.to_lower() } else { String.new() }
+    for r in combined {
+        if input.kind == "local" && r.remote || input.kind == "remote" && !r.remote {
+            continue
+        }
+        if q.len > 0 && !r.name.to_lower().contains(q) {
+            continue
+        }
+        matching.push(r.copy())
+    }
+    const total = matching.len
+    var page = json.array()
+    var i = input.cursor
+    while i < total && i < input.cursor + input.limit {
+        page.push(matching[i].to_json())
+        i += 1
+    }
+    var v = json.object()
+    v.set("refs", page)
+    v.set("isRepo", json.boolean(true))
+    v.set("hasPrimaryRemote", json.boolean(has_origin))
+    const shown = if total > input.cursor { i - input.cursor } else { 0 }
+    v.set("nextCursor", if input.cursor + shown < total { json.int(input.cursor + shown) } else { json.Value.Null })
+    v.set("totalCount", json.int(total))
+    return Ok(v)
+}
+
+@blocking
+fn fs_exists(p: str): bool {
+    return fs.exists(p)
+}
+
+// ---- changing refs
+
+/// `parseTrackingBranchByUpstreamRef`: the local branch that tracks `upstream_ref`.
+fn tracking_branch(stdout: str, upstream_ref: str): String? {
+    for line in stdout.split("\n") {
+        const t = line.trim()
+        if t.len == 0 {
+            continue
+        }
+        const tab = t.find("\t") ?? continue
+        const name = t[0..tab].trim()
+        var up = t[tab + 1..t.len].copy()
+        if const t2 = up.find("\t") {
+            up = up[0..t2].copy()
+        }
+        if name.len > 0 && up.trim().len > 0 && up.trim() == upstream_ref {
+            return name.copy()
+        }
+    }
+    return None
+}
+
+/// `vcs.switchRef`: a local branch, or a remote one through the local branch that tracks it
+/// (made when there is none).
+pub async fn switch_ref(g: Git, cwd: str, name: str): Result<json.Value, json.Value> {
+    const local_t = git.succeeds(g, "GitVcsDriver.switchRef.localInputExists", cwd, ["show-ref", "--verify", "--quiet", "refs/heads/{name}"], timeout_ms: 5000)
+    const remote_t = git.succeeds(g, "GitVcsDriver.switchRef.remoteExists", cwd, ["show-ref", "--verify", "--quiet", "refs/remotes/{name}"], timeout_ms: 5000)
+    const local_exists = (await local_t)?
+    const remote_exists = (await remote_t)?
+    var tracking: String? = None
+    if remote_exists {
+        const r = await git.run(g, "GitVcsDriver.switchRef.localTrackingBranch", cwd, ["for-each-ref", "--format=%(refname:short)\t%(upstream:short)", "refs/heads"], Options { timeout_ms: 5000, allow_nonzero: true })?
+        if r.code == 0 {
+            tracking = tracking_branch(r.stdout, name)
+        }
+    }
+    var target_exists = false
+    if remote_exists {
+        if const slash = name.find("/") {
+            if slash > 0 && slash < name.len - 1 {
+                const candidate = name[slash + 1..name.len].trim()
+                if candidate.len > 0 {
+                    target_exists = await git.succeeds(g, "GitVcsDriver.switchRef.localTrackedBranchTargetExists", cwd, ["show-ref", "--verify", "--quiet", "refs/heads/{candidate}"], timeout_ms: 5000)?
+                }
+            }
+        }
+    }
+    var args: List<String> = ["checkout", name.copy()]
+    if !local_exists && remote_exists {
+        if const t = tracking {
+            args = ["checkout", t.copy()]
+        } else if !target_exists {
+            args = ["checkout", "--track", name.copy()]
+        }
+    }
+    _ = await git.run(g, "GitVcsDriver.switchRef.checkout", cwd, args, Options { timeout_ms: 10000, fallback: Some("git checkout failed".copy()) })?
+    const current = await git.stdout(g, "GitVcsDriver.switchRef.currentBranch", cwd, ["branch", "--show-current"])?
+    var v = json.object()
+    const c = current.trim()
+    v.set("refName", if c.len > 0 { json.text(c) } else { json.Value.Null })
+    return Ok(v)
+}
+
+/// `vcs.createRef`: a branch at HEAD, switched to when asked.
+pub async fn create_ref(g: Git, cwd: str, name: str, switch_to: bool): Result<json.Value, json.Value> {
+    _ = await git.run(g, "GitVcsDriver.createRef", cwd, ["branch", name.copy()], Options { timeout_ms: 10000, fallback: Some("git branch create failed".copy()) })?
+    if switch_to {
+        _ = await switch_ref(g, cwd, name)?
+    }
+    var v = json.object()
+    v.set("refName", json.text(name))
+    return Ok(v)
+}
+
+fn pull_error(cwd: str, detail: str): json.Value {
+    return git.command_error("GitVcsDriver.pullCurrentBranch", cwd, Some(2), detail)
+}
+
+/// `vcs.pull`: a fast-forward of the current branch from its upstream.
+pub async fn pull(s: Status, cwd: str): Result<json.Value, json.Value> {
+    const g = s.git.copy()
+    const d = await status.details(s, cwd)?
+    const branch = d.branch.copy() ?? return Err(pull_error(cwd, "Cannot pull from detached HEAD."))
+    if d.upstream_ref == None {
+        return Err(pull_error(cwd, "Current branch has no upstream configured. Push with upstream first."))
+    }
+    const before = (await git.stdout(g, "GitVcsDriver.pullCurrentBranch.beforeSha", cwd, ["rev-parse", "HEAD"], true)?).trim().copy()
+    _ = await git.run(g, "GitVcsDriver.pullCurrentBranch.pull", cwd, ["pull", "--ff-only"], Options { timeout_ms: 30000, fallback: Some("git pull failed".copy()) })?
+    const after = (await git.stdout(g, "GitVcsDriver.pullCurrentBranch.afterSha", cwd, ["rev-parse", "HEAD"], true)?).trim().copy()
+    const refreshed = await status.details(s, cwd)?
+    var v = json.object()
+    v.set("status", json.text(if before.len > 0 && before == after { "skipped_up_to_date" } else { "pulled" }))
+    v.set("refName", json.text(branch))
+    v.set("upstreamRef", if const u = refreshed.upstream_ref { json.text(u) } else { json.Value.Null })
+    return Ok(v)
+}
+
+/// `vcs.removeWorktree`.
+pub async fn remove_worktree(g: Git, cwd: str, worktree: str, force: bool): Result<void, json.Value> {
+    var args: List<String> = ["worktree", "remove"]
+    if force {
+        args.push("--force")
+    }
+    args.push(worktree.copy())
+    _ = await git.run(g, "GitVcsDriver.removeWorktree", cwd, args, Options { timeout_ms: 15000, fallback: Some("git worktree remove failed".copy()) })?
+}
+
+/// `vcs.init` (`GitVcsDriver.initRepository`): `git -C <cwd> init` from the server's folder;
+/// a failure is `VcsProcessExitError` or another `VcsError`.
+pub async fn init(g: Git, cwd: str): Result<void, json.Value> {
+    const here = await spawn(() => workspace_here())
+    const out = match await git.run(g, "GitVcsDriver.initRepository", cwd, ["-C", cwd.copy(), "init"], Options { timeout_ms: 10000, max_output: 65536, allow_nonzero: true, spawn_cwd: Some(here) }) {
+        Ok(o) => o,
+        Err(e) => return Err(process_error(e, cwd)),
+    }
+    if out.code != 0 {
+        var e = json.object()
+        e.set("_tag", json.text("VcsProcessExitError"))
+        e.set("operation", json.text("GitVcsDriver.initRepository"))
+        e.set("command", json.text("git"))
+        e.set("cwd", json.text(cwd))
+        e.set("argumentCount", json.int(3))
+        e.set("exitCode", json.int(out.code))
+        e.set("detail", json.text("Process exited with a non-zero status."))
+        e.set("failureKind", json.text("command-failed"))
+        e.set("stderrLength", json.int(fields.utf16_len(out.stderr)))
+        e.set("stderrTruncated", json.boolean(out.stderr_truncated))
+        return Err(e)
+    }
+}
+
+@blocking
+fn workspace_here(): String {
+    return node.resolve(".")
+}
+
+/// The `VcsError` for a run of `VcsProcess` that did not get to an exit status.
+fn process_error(e: json.Value, cwd: str): json.Value {
+    const detail = e.get("detail").as_text() ?? "".copy()
+    var out = json.object()
+    const tag = if detail.starts_with("Git command timed out") { "VcsProcessTimeoutError" } else if detail.starts_with("Git output exceeded") { "VcsProcessOutputLimitError" } else { "VcsProcessSpawnError" }
+    out.set("_tag", json.text(tag))
+    out.set("operation", json.text("GitVcsDriver.initRepository"))
+    out.set("command", json.text("git"))
+    out.set("cwd", json.text(cwd))
+    out.set("argumentCount", json.int(3))
+    if e.has("cause") {
+        out.set("cause", e.get("cause"))
+    }
+    return out
+}
+
+// ---- baselines and file statuses
+
+/// `nonRepositoryFileBaseline`.
+pub fn non_repository_baseline(): json.Value {
+    var v = json.object()
+    v.set("repository", json.text("no-repository"))
+    v.set("head", blob("absent", None, None))
+    v.set("index", blob("absent", None, None))
+    v.set("renamedFrom", json.Value.Null)
+    return v
+}
+
+fn blob(state: str, oid: String?, contents: String?): json.Value {
+    var v = json.object()
+    v.set("status", json.text(state))
+    v.set("oid", if const o = oid { json.text(o) } else { json.Value.Null })
+    v.set("contents", if const c = contents { json.text(c) } else { json.Value.Null })
+    return v
+}
+
+/// Whether the text's first `chars` UTF-16 units hold a NUL.
+fn has_nul_early(text: str, chars: i64): bool {
+    var units = 0
+    for c in text.chars() {
+        if units >= chars {
+            return false
+        }
+        if (c as i64) == 0 {
+            return true
+        }
+        units += if (c as i64) > 0xFFFF { 2 } else { 1 }
+    }
+    return false
+}
+
+/// `readBaselineBlob`: one blob (`HEAD:./x` or `:0:./x`), never cut short.
+async fn baseline_blob(g: Git, cwd: str, spec: str): Result<json.Value, json.Value> {
+    const rev = await git.run(g, "GitVcsDriver.getFileBaseline.resolveOid", cwd, ["rev-parse", "--verify", "--quiet", spec.copy()], Options { allow_nonzero: true, timeout_ms: 10000 })?
+    if rev.code != 0 {
+        return Ok(blob("absent", None, None))
+    }
+    const oid = rev.stdout.trim().copy()
+    if oid.len == 0 {
+        return Ok(blob("absent", None, None))
+    }
+    const kind = await git.stdout(g, "GitVcsDriver.getFileBaseline.objectType", cwd, ["cat-file", "-t", oid.copy()])?
+    if kind.trim() != "blob" {
+        return Ok(blob("absent", None, None))
+    }
+    const size_text = await git.stdout(g, "GitVcsDriver.getFileBaseline.objectSize", cwd, ["cat-file", "-s", oid.copy()])?
+    const size = git.parse_int(size_text) ?? -1
+    if size < 0 || size > BASELINE_MAX_BYTES {
+        return Ok(blob("too-large", Some(oid), None))
+    }
+    const b = await git.run(g, "GitVcsDriver.getFileBaseline.readBlob", cwd, ["cat-file", "blob", oid.copy()], Options { max_output: BASELINE_MAX_BYTES + 1024, timeout_ms: 15000, fallback: Some("git cat-file blob failed".copy()) })?
+    if b.stdout_truncated {
+        return Ok(blob("too-large", Some(oid), None))
+    }
+    if has_nul_early(b.stdout, BINARY_SNIFF_CHARS) {
+        return Ok(blob("binary", Some(oid), None))
+    }
+    return Ok(blob("ok", Some(oid), Some(b.stdout.copy())))
+}
+
+/// `findStagedRenameOrigin`: the old path of a staged rename to `root_relative`.
+async fn staged_rename_origin(g: Git, cwd: str, root_relative: str): Result<String?, json.Value> {
+    const st = await git.run(g, "GitVcsDriver.getFileBaseline.renameProbe", cwd, ["status", "--porcelain=2", "-z", "--untracked-files=no"], Options { allow_nonzero: true, timeout_ms: 10000 })?
+    if st.code != 0 || st.stdout_truncated {
+        return Ok(None)
+    }
+    var records: List<String> = []
+    for r in st.stdout.split("\u{0}") {
+        records.push(r.copy())
+    }
+    var i = 0
+    while i < records.len - 1 {
+        const entry = records[i].copy()
+        if !entry.starts_with("2 ") {
+            i += 1
+            continue
+        }
+        var parts: List<String> = []
+        for p in entry.split(" ") {
+            parts.push(p.copy())
+        }
+        var entry_path = String.new()
+        if parts.len > 9 {
+            entry_path = parts[9..parts.len].join(" ")
+        }
+        const orig = records[i + 1].copy()
+        if parts.len > 1 && parts[1].starts_with("R") && entry_path == root_relative && orig.len > 0 {
+            return Ok(Some(orig))
+        }
+        i += 2
+    }
+    return Ok(None)
+}
+
+fn escapes_root(rel: str): bool {
+    if rel.starts_with("/") {
+        return true
+    }
+    for part in rel.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+/// `vcs.getFileBaseline`: the file as HEAD and the index have it, following a staged rename.
+pub async fn file_baseline(g: Git, cwd: str, relative_path: str): Result<json.Value, json.Value> {
+    const rel = relative_path.replace("\\", "/")
+    if escapes_root(rel) {
+        return Err(git.command_error("GitVcsDriver.getFileBaseline", cwd, Some(0), "relativePath escapes the workspace root."))
+    }
+    const index = await baseline_blob(g, cwd, ":0:./{rel}")?
+    var head = await baseline_blob(g, cwd, "HEAD:./{rel}")?
+    var renamed_from = json.Value.Null
+    if head.get("status").as_text() == Some("absent".copy()) {
+        const prefix = await git.stdout(g, "GitVcsDriver.getFileBaseline.showPrefix", cwd, ["rev-parse", "--show-prefix"])?
+        const root_relative = "{prefix.trim()}{rel}"
+        if const origin = await staged_rename_origin(g, cwd, root_relative)? {
+            const renamed = await baseline_blob(g, cwd, "HEAD:{origin}")?
+            if renamed.get("status").as_text() != Some("absent".copy()) {
+                head = renamed
+                renamed_from = json.text(origin)
+            }
+        }
+    }
+    var v = json.object()
+    v.set("repository", json.text("ok"))
+    v.set("head", head)
+    v.set("index", index)
+    v.set("renamedFrom", renamed_from)
+    return Ok(v)
+}
+
+/// `relativizePorcelainStatusPath`.
+fn relativize(raw: str, prefix: str): String? {
+    const normalized = raw.replace("\\", "/")
+    if prefix.len == 0 {
+        return if normalized.len > 0 { Some(normalized) } else { None }
+    }
+    if !normalized.starts_with(prefix) {
+        return None
+    }
+    const rest = normalized[prefix.len..normalized.len]
+    return if rest.len > 0 { Some(rest.copy()) } else { None }
+}
+
+fn status_of_code(code: str): str {
+    return if code == "M" || code == "T" { "modified" } else if code == "A" || code == "C" { "added" } else if code == "D" { "deleted" } else if code == "R" { "renamed" } else { "modified" }
+}
+
+/// `parsePorcelainFileStatuses`: `git status --porcelain=2 -z` as one entry per path, the
+/// working tree's state first, under the folder asked about; up to `limit` of them.
+pub fn file_statuses_of(stdout: str, prefix: str, limit: i64): (json.Value, bool) {
+    var entries = json.array()
+    var truncated = false
+    var records: List<String> = []
+    for r in stdout.split("\u{0}") {
+        records.push(r.copy())
+    }
+    var i = 0
+    while i < records.len {
+        const record = records[i].copy()
+        i += 1
+        if record.len == 0 {
+            continue
+        }
+        var raw = String.new()
+        var state = ""
+        var staged = false
+        if record.starts_with("? ") {
+            raw = record[2..record.len].copy()
+            state = "untracked"
+        } else if record.starts_with("u ") {
+            var parts: List<String> = []
+            for p in record.split(" ") {
+                parts.push(p.copy())
+            }
+            raw = if parts.len > 10 { parts[10..parts.len].join(" ") } else { String.new() }
+            state = "conflicted"
+        } else if record.starts_with("1 ") || record.starts_with("2 ") {
+            const rename = record.starts_with("2 ")
+            var parts: List<String> = []
+            for p in record.split(" ") {
+                parts.push(p.copy())
+            }
+            const from = if rename { 9 } else { 8 }
+            raw = if parts.len > from { parts[from..parts.len].join(" ") } else { String.new() }
+            const xy = if parts.len > 1 { parts[1].copy() } else { String.new() }
+            const worktree_code = if xy.len > 1 { xy[1..2].copy() } else { ".".copy() }
+            staged = worktree_code == "."
+            if rename {
+                state = "renamed"
+                // The origin path is a record of its own.
+                i += 1
+            } else {
+                var code = worktree_code.copy()
+                if worktree_code == "." {
+                    code = if xy.len > 0 { xy[0..1].copy() } else { ".".copy() }
+                }
+                state = status_of_code(code)
+            }
+        } else {
+            continue
+        }
+        const p = relativize(raw, prefix) ?? continue
+        if entries.len() >= limit {
+            truncated = true
+            break
+        }
+        var e = json.object()
+        e.set("path", json.text(p))
+        e.set("status", json.text(state))
+        e.set("staged", json.boolean(staged))
+        entries.push(e)
+    }
+    return (entries, truncated)
+}
+
+/// `vcs.getFileStatuses`.
+pub async fn file_statuses(g: Git, cwd: str): Result<json.Value, json.Value> {
+    const args: List<String> = ["status", "--porcelain=2", "-z", "--ignored=no"]
+    const st = await git.run(g, "GitVcsDriver.getFileStatuses.status", cwd, args.copy(), Options { allow_nonzero: true })?
+    if st.code != 0 {
+        if git.is_not_repository(st.stderr) {
+            return Ok(no_repository_statuses())
+        }
+        return Err(git.exit_error("GitVcsDriver.getFileStatuses", cwd, 4, "Git status failed.", st))
+    }
+    const prefix = await git.stdout(g, "GitVcsDriver.getFileStatuses.showPrefix", cwd, ["rev-parse", "--show-prefix"])?
+    const (entries, truncated) = file_statuses_of(st.stdout, prefix.trim(), FILE_STATUS_LIMIT)
+    var v = json.object()
+    v.set("repository", json.text("ok"))
+    v.set("entries", entries)
+    v.set("truncated", json.boolean(truncated || st.stdout_truncated))
+    return Ok(v)
+}
+
+pub fn no_repository_statuses(): json.Value {
+    var v = json.object()
+    v.set("repository", json.text("no-repository"))
+    v.set("entries", json.array())
+    v.set("truncated", json.boolean(false))
+    return v
+}
+
+fn r(name: str, remote: bool, own remote_name: String? = None): Ref {
+    return Ref { name: name.copy(), remote: remote, remote_name: remote_name }
+}
+
+test "branch lines name branches, the current one marked" {
+    assert branch_line("* main") == Some(("main".copy(), true))
+    assert branch_line("+ wt-branch") == Some(("wt-branch".copy(), false))
+    assert branch_line("  feature/x") == Some(("feature/x".copy(), false))
+    assert branch_line("  origin/HEAD -> origin/main") == None
+    assert branch_line("* (HEAD detached at abc123)") == None
+}
+
+test "an origin branch with a local twin is left out" {
+    const refs = dedupe([r("main", false), r("origin/main", true, Some("origin".copy())), r("origin/dev", true, Some("origin".copy())), r("up/main", true, Some("up".copy()))])
+    var names: List<String> = []
+    for x in refs {
+        names.push(x.name.copy())
+    }
+    assert names == ["main".copy(), "origin/dev".copy(), "up/main".copy()]
+}
+
+test "file statuses follow the working tree, then the index" {
+    const out = "1 .M N... 100644 100644 100644 a a src/a.ts\u{0}1 A. N... 0 100644 100644 0 b src/new.ts\u{0}2 R. N... 100644 100644 100644 c c R100 src/b.ts\u{0}src/old.ts\u{0}? src/untracked dir/\u{0}u UU N... 100644 100644 100644 100644 d e f src/c.ts\u{0}1 .D N... 100644 100644 0 a a other/x\u{0}"
+    const (entries, truncated) = file_statuses_of(out, "src/", 10)
+    assert !truncated
+    assert entries.to_json() == "[\{\"path\":\"a.ts\",\"status\":\"modified\",\"staged\":false\},\{\"path\":\"new.ts\",\"status\":\"added\",\"staged\":true\},\{\"path\":\"b.ts\",\"status\":\"renamed\",\"staged\":true\},\{\"path\":\"untracked dir/\",\"status\":\"untracked\",\"staged\":false\},\{\"path\":\"c.ts\",\"status\":\"conflicted\",\"staged\":false\}]"
+    const (few, cut) = file_statuses_of(out, "", 2)
+    assert few.len() == 2 && cut
+}
+
+test "baselines refuse paths out of the workspace and spot binary text" {
+    assert escapes_root("/etc/passwd") && escapes_root("a/../../b") && escapes_root("..") && !escapes_root("a/..b/c")
+    assert has_nul_early("ab\u{0}c", 8000) && !has_nul_early("abc", 8000)
+    assert tracking_branch("main\torigin/main\nfeature\t\n", "origin/main") == Some("main".copy())
+}

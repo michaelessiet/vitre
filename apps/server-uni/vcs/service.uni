@@ -1,0 +1,302 @@
+//! The VCS methods (slice 4): their payloads, their routing and their answers, as
+//! `apps/server/src/ws.ts` wires `VcsStatusBroadcaster`, `GitWorkflowService`,
+//! `VcsProvisioningService` and `ReviewService` to them.
+//!
+//! As `GitWorkflowService` does, each method first asks whether the folder is in a git work
+//! tree. The methods that read answer a folder outside one with their "no repository" shape;
+//! those that change something fail with a `GitCommandError` of the `vcs-route` command. After
+//! a change, the folder's status is refreshed for its streams, forked.
+import config.issues
+import config.store.{Store}
+import json
+import rpc.envelope
+import rpc.link.{Link}
+import vcs.broadcaster
+import vcs.broadcaster.{Broadcaster}
+import vcs.git
+import vcs.git.{Git}
+import vcs.refs
+import vcs.review
+import vcs.status
+import workspace.payload as fields
+
+/// The VCS methods' shared parts. Copies share them.
+pub struct Vcs {
+    pub git: Git
+    pub broadcaster: Broadcaster
+    pub roots: review.Roots
+}
+
+/// `state_dir` for git's ceiling; `workspace` (the server's folder) and `worktrees` for the
+/// folders a review may look at; the store for `automaticGitFetchInterval`.
+pub fn new(state_dir: str, workspace: str, worktrees: str, store: Store): Vcs {
+    const g = Git { state_dir: state_dir.copy() }
+    return Vcs { git: g.copy(), broadcaster: broadcaster.new(status.new(g), store), roots: review.Roots { workspace: workspace.copy(), worktrees: worktrees.copy() } }
+}
+
+/// The methods of this slice, with the scope each needs, in the order of
+/// `packages/contracts/src/rpc.ts`.
+pub const METHODS: [(str, str); 11] = [
+    ("vcs.pull", "orchestration:operate"),
+    ("vcs.refreshStatus", "orchestration:read"),
+    ("vcs.listRefs", "orchestration:read"),
+    ("vcs.removeWorktree", "orchestration:operate"),
+    ("vcs.createRef", "orchestration:operate"),
+    ("vcs.switchRef", "orchestration:operate"),
+    ("vcs.init", "orchestration:operate"),
+    ("vcs.getFileBaseline", "orchestration:read"),
+    ("vcs.getFileStatuses", "orchestration:read"),
+    ("review.getDiffPreview", "review:write"),
+    ("subscribeVcsStatus", "orchestration:read"),
+]
+
+/// What a method answers: a value, a typed error, or a defect for a payload it cannot read.
+enum Outcome {
+    Value(value: json.Value)
+    Failure(error: json.Value)
+    Defect(message: String)
+}
+
+fn outcome_of(r: Result<json.Value, json.Value>): Outcome {
+    return match r {
+        Ok(v) => Outcome.Value(v.copy()),
+        Err(e) => Outcome.Failure(e.copy()),
+    }
+}
+
+fn frame(id: str, o: Outcome): String {
+    return match o {
+        Value(v) => envelope.exit_success(id, v.copy()),
+        Failure(e) => envelope.exit_failure(id, e.copy()),
+        Defect(m) => envelope.exit_defect(id, m),
+    }
+}
+
+/// `VcsUnsupportedOperationError`.
+fn unsupported(operation: str, kind: str, detail: str): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("VcsUnsupportedOperationError"))
+    e.set("operation", json.text(operation))
+    e.set("kind", json.text(kind))
+    e.set("detail", json.text(detail))
+    return e
+}
+
+/// `ensureGitCommand`: the folder must be in a git work tree.
+async fn ensure_git(v: Vcs, operation: str, cwd: str): Result<void, json.Value> {
+    const found = match await status.is_repository(v.git, cwd) {
+        Ok(f) => f,
+        Err(e) => false,
+    }
+    if !found {
+        return Err(git.command_error(operation, cwd, None, "Failed to resolve the VCS driver for this Git command.", cause: Some(git.defect(unsupported("VcsDriverRegistry.resolve", "unknown", "No supported VCS repository was detected at {cwd}."))), command: "vcs-route"))
+    }
+}
+
+/// `detectGitRepositoryForCommand`: whether the folder is in a git work tree.
+async fn detect_git(v: Vcs, operation: str, cwd: str): Result<bool, json.Value> {
+    return match await status.is_repository(v.git, cwd) {
+        Ok(f) => Ok(f),
+        Err(e) => Err(git.command_error(operation, cwd, None, "Failed to detect a VCS repository for this Git command.", cause: Some(git.defect(e)), command: "vcs-route")),
+    }
+}
+
+/// A `NonNegativeInt` that may be left out.
+fn optional_count(payload: json.Value, name: str): Result<i64?> {
+    if !payload.has(name) {
+        return Ok(None)
+    }
+    const x = payload.get(name)
+    const kp = issues.key("", name)
+    const n = x.as_number() ?? return error(issues.at("Expected number, got {issues.show(x)}", kp))
+    const i = x.as_int() ?? return error(issues.at("Expected an integer, got {issues.show(x)}", kp))
+    if (i as f64) != n {
+        return error(issues.at("Expected an integer, got {issues.show(x)}", kp))
+    }
+    if i < 0 {
+        return error(issues.at("Expected a value greater than or equal to 0, got {issues.show(x)}", kp))
+    }
+    return Some(i)
+}
+
+fn list_input(payload: json.Value, own cwd: String): Result<refs.ListInput> {
+    var input = refs.ListInput { cwd: cwd }
+    input.query = fields.optional_text(payload, "query", max: 256)?
+    input.cursor = optional_count(payload, "cursor")? ?? 0
+    input.include_matching_remote = fields.optional_bool(payload, "includeMatchingRemoteRefs")? ?? false
+    if payload.has("refKind") {
+        const k = payload.get("refKind")
+        const t = k.as_text() ?? "".copy()
+        if t != "all" && t != "local" && t != "remote" {
+            return error(issues.at("Expected \"all\" | \"local\" | \"remote\", got {issues.show(k)}", issues.key("", "refKind")))
+        }
+        input.kind = t
+    }
+    input.limit = fields.positive_int(payload, "limit", 200, required: false)? ?? 100
+    return input
+}
+
+/// Runs a method of this slice that is not a stream.
+async fn call(v: Vcs, l: Link, tag: str, payload: json.Value): Outcome {
+    match fields.object(payload) {
+        Ok(_) => {}
+        Err(e) => return Outcome.Defect(e.message),
+    }
+    const cwd = match fields.text(payload, "cwd") {
+        Ok(c) => c,
+        Err(e) => return Outcome.Defect(e.message),
+    }
+    if tag == "vcs.refreshStatus" {
+        const key = await status.key_of(cwd)
+        return outcome_of(await broadcaster.refresh(v.broadcaster, key, Some(l.copy())))
+    }
+    if tag == "vcs.listRefs" {
+        const input = match list_input(payload, cwd.copy()) {
+            Ok(i) => i,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return match await detect_git(v, "GitWorkflowService.listRefs", cwd) {
+            Ok(true) => outcome_of(await refs.list_refs(v.git, input)),
+            Ok(false) => Outcome.Value(refs.non_repository_refs()),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    }
+    if tag == "vcs.getFileBaseline" {
+        const rel = match fields.text(payload, "relativePath") {
+            Ok(r) => r,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return match await detect_git(v, "GitWorkflowService.getFileBaseline", cwd) {
+            Ok(true) => outcome_of(await refs.file_baseline(v.git, cwd, rel)),
+            Ok(false) => Outcome.Value(refs.non_repository_baseline()),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    }
+    if tag == "vcs.getFileStatuses" {
+        return match await detect_git(v, "GitWorkflowService.getFileStatuses", cwd) {
+            Ok(true) => outcome_of(await refs.file_statuses(v.git, cwd)),
+            Ok(false) => Outcome.Value(refs.no_repository_statuses()),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    }
+    if tag == "review.getDiffPreview" {
+        var input = review.Input { cwd: cwd.copy() }
+        match fields.optional_text(payload, "baseRef") {
+            Ok(b) => input.base_ref = b,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        match fields.optional_bool(payload, "ignoreWhitespace") {
+            Ok(b) => input.ignore_whitespace = b ?? false,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        return outcome_of(await review.preview(v.git, v.roots, input))
+    }
+    // The methods that change the repository.
+    var answer = Outcome.Defect("Unknown request tag: {tag}")
+    if tag == "vcs.init" {
+        var kind = "git".copy()
+        if payload.has("kind") {
+            const k = payload.get("kind")
+            const t = k.as_text() ?? "".copy()
+            if t != "git" && t != "jj" && t != "unknown" {
+                return Outcome.Defect(issues.at("Expected \"git\" | \"jj\" | \"unknown\", got {issues.show(k)}", issues.key("", "kind")))
+            }
+            kind = t
+        }
+        if kind == "unknown" {
+            return Outcome.Failure(unsupported("VcsProvisioningService.resolveRequestedKind", "unknown", "A concrete VCS driver kind is required for repository provisioning."))
+        }
+        if kind == "jj" {
+            return Outcome.Failure(unsupported("VcsDriverRegistry.get", "jj", "No jj VCS driver is registered."))
+        }
+        answer = match await refs.init(v.git, cwd) {
+            Ok(_) => Outcome.Value(json.Value.Null),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    } else if tag == "vcs.pull" {
+        answer = match await ensure_git(v, "GitWorkflowService.pullCurrentBranch", cwd) {
+            Ok(_) => outcome_of(await refs.pull(v.broadcaster.status, cwd)),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    } else if tag == "vcs.createRef" || tag == "vcs.switchRef" {
+        const name = match fields.text(payload, "refName") {
+            Ok(n) => n,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        var switch_to = false
+        if tag == "vcs.createRef" {
+            switch_to = match fields.optional_bool(payload, "switchRef") {
+                Ok(b) => b ?? false,
+                Err(e) => return Outcome.Defect(e.message),
+            }
+        }
+        const operation = if tag == "vcs.createRef" { "GitWorkflowService.createRef" } else { "GitWorkflowService.switchRef" }
+        answer = match await ensure_git(v, operation, cwd) {
+            Ok(_) => outcome_of(if tag == "vcs.createRef" { await refs.create_ref(v.git, cwd, name, switch_to) } else { await refs.switch_ref(v.git, cwd, name) }),
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    } else if tag == "vcs.removeWorktree" {
+        const p = match fields.text(payload, "path") {
+            Ok(x) => x,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        const force = match fields.optional_bool(payload, "force") {
+            Ok(b) => b ?? false,
+            Err(e) => return Outcome.Defect(e.message),
+        }
+        answer = match await ensure_git(v, "GitWorkflowService.removeWorktree", cwd) {
+            Ok(_) => match await refs.remove_worktree(v.git, cwd, p, force) {
+                Ok(_) => Outcome.Value(json.Value.Null),
+                Err(e) => Outcome.Failure(e.copy()),
+            },
+            Err(e) => Outcome.Failure(e.copy()),
+        }
+    }
+    match answer {
+        Value(_) => broadcaster.refresh_after_change(v.broadcaster, cwd.copy(), l.copy()).detach(),
+        _ => {}
+    }
+    return answer
+}
+
+/// Answers a method of this slice.
+pub async fn answer(v: Vcs, l: Link, own id: String, tag: str, payload: json.Value) {
+    if tag == "subscribeVcsStatus" {
+        match fields.object(payload) {
+            Ok(_) => {}
+            Err(e) => return l.send(envelope.exit_defect(id, e.message)),
+        }
+        const cwd = match fields.text(payload, "cwd") {
+            Ok(c) => c,
+            Err(e) => return l.send(envelope.exit_defect(id, e.message)),
+        }
+        await broadcaster.stream(v.broadcaster, l, id, cwd)
+        return
+    }
+    const o = await call(v, l, tag, payload)
+    l.send(frame(id, o))
+}
+
+pub fn handles(tag: str): bool {
+    const all = METHODS
+    for (t, _) in all {
+        if t == tag {
+            return true
+        }
+    }
+    return false
+}
+
+test "the slice's methods and their scopes" {
+    assert handles("vcs.pull") && handles("subscribeVcsStatus") && handles("review.getDiffPreview")
+    assert !handles("vcs.createWorktree") && !handles("git.runStackedAction")
+}
+
+test "listRefs payloads decode with Effect's messages" {
+    const p = json.parse("\{\"cwd\":\"/w\",\"cursor\":-1\}")?
+    assert list_input(p, "/w".copy()).err()!.message == "Expected a value greater than or equal to 0, got -1\n  at [\"cursor\"]"
+    const q = json.parse("\{\"cwd\":\"/w\",\"refKind\":\"x\"\}")?
+    assert list_input(q, "/w".copy()).err()!.message == "Expected \"all\" | \"local\" | \"remote\", got \"x\"\n  at [\"refKind\"]"
+    const ok = list_input(json.parse("\{\"cwd\":\"/w\",\"query\":\" ma \",\"limit\":5\}")?, "/w".copy())?
+    assert ok.query == Some("ma".copy()) && ok.limit == 5 && ok.cursor == 0 && ok.kind == "all"
+}
