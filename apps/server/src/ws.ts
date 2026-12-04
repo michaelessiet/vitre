@@ -124,6 +124,8 @@ import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspaceWatcher from "./workspace/WorkspaceWatcher.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
+import * as VcsRefreshFeed from "./vcs/VcsRefreshFeed.ts";
+import { GATEWAY_WS_METHODS, GatewayRpcGroup } from "./gateway/GatewayRpc.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as ReviewService from "./review/ReviewService.ts";
@@ -506,6 +508,42 @@ function toAuthAccessStreamEvent(
       };
   }
 }
+
+/**
+ * The private methods of the Uni gateway (`gateway/GatewayRpc.ts`), served beside
+ * `WsRpcGroup` on the same socket.
+ */
+const makeGatewayRpcLayer = (currentSession: EnvironmentAuth.AuthenticatedSession) =>
+  GatewayRpcGroup.toLayer(
+    Effect.gen(function* () {
+      // Optional, so that layers built without it (as in tests) still serve the socket.
+      const refreshFeed = yield* Effect.serviceOption(VcsRefreshFeed.VcsRefreshFeed);
+      const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+      const missingScope = () =>
+        new EnvironmentAuthorizationError({
+          message: `The authenticated token is missing required scope: ${AuthOrchestrationReadScope}.`,
+          requiredScope: AuthOrchestrationReadScope,
+        });
+      return GatewayRpcGroup.of({
+        [GATEWAY_WS_METHODS.vcsStatusPr]: (input) =>
+          currentSession.scopes.includes(AuthOrchestrationReadScope)
+            ? (input.invalidate ? gitWorkflow.invalidateStatus(input.cwd) : Effect.void).pipe(
+                Effect.andThen(
+                  gitWorkflow.remoteStatus({ cwd: input.cwd }, { refreshUpstream: false }),
+                ),
+                Effect.map((remote) => ({ pr: remote?.pr ?? null })),
+                Effect.orElseSucceed(() => ({ pr: null })),
+              )
+            : Effect.fail(missingScope()),
+        [GATEWAY_WS_METHODS.subscribeVcsRefreshRequests]: () =>
+          currentSession.scopes.includes(AuthOrchestrationReadScope)
+            ? refreshFeed._tag === "Some"
+              ? refreshFeed.value.requests
+              : Stream.never
+            : Stream.fail(missingScope()),
+      });
+    }),
+  );
 
 const makeWsRpcLayer = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
@@ -2525,11 +2563,13 @@ export const websocketRpcRouteLayer = Layer.unwrap(
             failEnvironmentInternal("internal_error", error),
           ),
         );
-        const rpcWebSocketHttpEffect = yield* RpcServer.toHttpEffectWebsocket(WsRpcGroup, {
-          disableTracing: true,
-        }).pipe(
+        const rpcWebSocketHttpEffect = yield* RpcServer.toHttpEffectWebsocket(
+          WsRpcGroup.merge(GatewayRpcGroup),
+          { disableTracing: true },
+        ).pipe(
           Effect.provide(
             makeWsRpcLayer(session, previewAutomationBroker).pipe(
+              Layer.merge(makeGatewayRpcLayer(session)),
               Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(ProviderMaintenanceRunner.layer),
               Layer.provide(ProviderAuthRunner.layer),

@@ -1,0 +1,170 @@
+//! The Node child: the existing `apps/server`, started on a private port behind the gateway,
+//! which answers every method the gateway does not implement yet.
+//!
+//! It is started the way `crates/vitre-sidecar/src/spawn.rs` starts the sidecar: `node
+//! <entry> --bootstrap-fd 0`, the bootstrap envelope on standard input, `T3CODE_*` variables
+//! removed, `VITRE_READY_SIGNAL=1`, and readiness read from standard output. It stays in the
+//! gateway's process group, so the desktop app's group SIGTERM reaches it as well.
+import crypto
+import encoding
+import io
+import net
+import process
+import time
+
+/// The variables `spawn.rs` clears so that a parent dev runner cannot override the envelope.
+pub const T3CODE_ENV_NAMES: [str; 10] = ["T3CODE_PORT", "T3CODE_MODE", "T3CODE_NO_BROWSER", "T3CODE_HOST", "T3CODE_DESKTOP_WS_URL", "T3CODE_DESKTOP_LAN_ACCESS", "T3CODE_DESKTOP_LAN_HOST", "T3CODE_DESKTOP_HTTPS_ENDPOINTS", "T3CODE_TAILSCALE_SERVE", "T3CODE_TAILSCALE_SERVE_PORT"]
+
+pub const READY_LINE: str = "VITRE_BACKEND_READY_V1"
+
+/// How long the child may take to become ready, as the app's supervisor allows the sidecar.
+pub const READY_TIMEOUT_MS: i64 = 60000
+
+pub struct Config {
+    /// The Node binary, `node` on `PATH` by default.
+    pub node: String
+    /// `apps/server/dist/bin.mjs`, or the packaged `server/bin.mjs`.
+    pub entry: String
+}
+
+/// A running child.
+pub struct NodeChild {
+    pub child: process.Child
+    pub port: i64
+    /// Its standard output, and what of it is not yet a whole line.
+    out: process.Pipe
+    pending: List<u8> = List<u8>.new()
+
+    /// Waits for the readiness line, writing the child's other lines to our standard output
+    /// as they come, as the sidecar's own output would be. An error if the child ends first.
+    /// Gives the child back, ready.
+    pub async fn wait_ready(own self): Result<NodeChild> {
+        var c = self
+        while true {
+            const part = await c.out.read()?
+            if part.len == 0 {
+                return error("the Node server exited before it was ready")
+            }
+            c.pending.extend(part)
+            const (lines, rest) = split_lines(c.pending)
+            c.pending = rest
+            var ready = false
+            for line in lines {
+                if line == READY_LINE {
+                    ready = true
+                } else {
+                    io.write("{line}\n")
+                }
+            }
+            io.flush()
+            if ready {
+                return c
+            }
+        }
+        return c
+    }
+
+    /// Copies the rest of the child's standard output to ours, a whole line at a time so that
+    /// no line of the child's is cut by one of ours, until it closes.
+    pub async fn forward_output(own self) {
+        var pending = self.pending.copy()
+        while true {
+            const part = match await self.out.read() {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+            if part.len == 0 {
+                break
+            }
+            pending.extend(part)
+            const (lines, rest) = split_lines(pending)
+            pending = rest
+            for line in lines {
+                io.write("{line}\n")
+            }
+            io.flush()
+        }
+        if pending.len > 0 {
+            io.write("{String.from_utf8_lossy(pending)}\n")
+            io.flush()
+        }
+    }
+}
+
+/// The whole lines in `buf`, and the bytes after the last line break.
+pub fn split_lines(buf: [u8]): (List<String>, List<u8>) {
+    var lines: List<String> = []
+    var start = 0
+    for i in 0..buf.len {
+        if buf[i] == '\n' {
+            lines.push(String.from_utf8_lossy(buf[start..i]))
+            start = i + 1
+        }
+    }
+    var rest = List<u8>.new()
+    rest.extend(buf[start..buf.len])
+    return (lines, rest)
+}
+
+/// A free port on 127.0.0.1 for the child. Another program could take it before the child
+/// binds it; the child then fails to start and the gateway exits, and the app restarts both.
+pub fn free_port(): Result<i64> {
+    const l = net.listen("127.0.0.1", 0)?
+    const port = l.port
+    l.close()
+    return port
+}
+
+/// A random token for the child's bootstrap envelope: 24 random bytes as hex, as the app makes
+/// its own (`random_hex_token`). The app's token is never given to the child.
+pub fn internal_token(): String {
+    return encoding.hex(crypto.random_bytes(24))
+}
+
+/// Starts the child with `envelope` on its standard input, which is then closed.
+pub async fn start(cfg: Config, port: i64, envelope: str): Result<NodeChild> {
+    var cmd = process.command(cfg.node, [cfg.entry, "--bootstrap-fd", "0"])
+    const names = T3CODE_ENV_NAMES
+    for name in names {
+        cmd = cmd.env_remove(name)
+    }
+    cmd = cmd.env_remove("ELECTRON_RUN_AS_NODE").env("VITRE_READY_SIGNAL", "1")
+    cmd = cmd.stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Inherit)
+    var child = cmd.spawn()?
+    const wrote = await child.stdin.write("{envelope}\n")
+    child.stdin.close()
+    wrote?
+    return NodeChild { child: child.copy(), port: port, out: child.stdout.copy() }
+}
+
+/// Asks the child to stop with SIGTERM, and kills it if it has not ended within `grace_ms`.
+pub async fn stop(child: process.Child, grace_ms: i64) {
+    const sent = child.signal(15)
+    const deadline = time.now_ms() + grace_ms
+    while time.now_ms() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Err(_) => return,
+            Ok(None) => await time.sleep(10),
+        }
+    }
+    const killed = child.kill()
+    const reaped = await child.wait()
+}
+
+test "the internal token looks like the app's" {
+    const t = internal_token()
+    assert t.len == 48
+    assert t != internal_token()
+}
+
+test "output is cut into lines, keeping what is left" {
+    const (lines, rest) = split_lines("a\nVITRE_BACKEND_READY_V1\npart".bytes().to_list())
+    assert lines == ["a", "VITRE_BACKEND_READY_V1"]
+    assert String.from_utf8_lossy(rest) == "part"
+}
+
+test "a free port is a real port" {
+    const p = free_port()?
+    assert p > 0 && p < 65536
+}

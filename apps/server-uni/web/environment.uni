@@ -1,0 +1,162 @@
+//! `GET /.well-known/t3/environment`: the `ExecutionEnvironmentDescriptor` that
+//! `apps/server/src/environment/ServerEnvironment.ts` serves, worked out the same way. The app
+//! polls it for readiness, so the gateway answers it only once the Node child is ready.
+import fs
+import json
+import path
+import process
+import uuid
+
+/// `version` in `apps/server/package.json`; `checks/version_check.uni` keeps them equal.
+pub const SERVER_VERSION: str = "0.0.28"
+
+/// The persisted environment id, made on first start: `readPersistedEnvironmentId` and
+/// `persistEnvironmentId`. The gateway runs this before it starts the Node child, so both
+/// read the same id.
+@blocking
+pub fn environment_id(id_path: str): Result<String> {
+    if fs.exists(id_path) {
+        const raw = fs.read_text(id_path)?.trim().copy()
+        if raw.len > 0 {
+            return raw
+        }
+    }
+    const made = uuid.v4().display()
+    fs.write_text(id_path, "{made}\n")?
+    return made
+}
+
+/// The output of a command that succeeded, trimmed, or `None`.
+@blocking
+fn command_text(program: str, args: [str]): String? {
+    const out = process.command(program, args).stderr(process.Stdio.Null).output_blocking().ok()?
+    if !out.status.is_success() {
+        return None
+    }
+    const text = out.text()
+    const t = text.trim()
+    return if t.len > 0 { Some(t.copy()) } else { None }
+}
+
+/// `parseMachineInfoValue`: a `KEY=value` line of `/etc/machine-info`, unquoted.
+pub fn machine_info_value(raw: str, key: str): String? {
+    for line in raw.lines() {
+        const t = line.trim()
+        if t.len == 0 || t.starts_with("#") || !t.starts_with("{key}=") {
+            continue
+        }
+        const value = t[key.len + 1..t.len].trim()
+        var inner = value
+        if value.len >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) {
+            inner = value[1..value.len - 1]
+        }
+        const v = inner.trim()
+        return if v.len > 0 { Some(v.copy()) } else { None }
+    }
+    return None
+}
+
+/// `os.platform()` and `os.arch()` in the terms of `ExecutionEnvironmentPlatform`.
+@blocking
+pub fn platform(): (String, String) {
+    const kernel = command_text("uname", ["-s"]) ?? "".copy()
+    const machine = command_text("uname", ["-m"]) ?? "".copy()
+    const lower = kernel.to_lower()
+    const os = match lower {
+        "darwin" => "darwin",
+        "linux" => "linux",
+        _ => if kernel.starts_with("MINGW") || kernel.starts_with("CYGWIN") { "windows" } else { "unknown" },
+    }
+    const arch = match machine {
+        "arm64" => "arm64",
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "amd64" => "x64",
+        _ => "other",
+    }
+    return (os.copy(), arch.copy())
+}
+
+/// `resolveServerEnvironmentLabel`: the computer's friendly name, else its host name, else the
+/// name of the folder the server runs in.
+@blocking
+pub fn label(os: str, cwd: str): String {
+    if os == "darwin" {
+        if const name = command_text("scutil", ["--get", "ComputerName"]) {
+            return name
+        }
+    } else if os == "linux" {
+        if fs.exists("/etc/machine-info") {
+            if const raw = fs.read_text("/etc/machine-info").ok() {
+                if const pretty = machine_info_value(raw, "PRETTY_HOSTNAME") {
+                    return pretty
+                }
+            }
+        }
+        if const pretty = command_text("hostnamectl", ["--pretty"]) {
+            return pretty
+        }
+    }
+    if const host = command_text("uname", ["-n"]) {
+        return host
+    }
+    const base = path.base(cwd).trim()
+    return if base.len > 0 { base.copy() } else { "Vitre environment".copy() }
+}
+
+/// The descriptor's JSON. A desktop-managed server says that it is updated with the app.
+pub fn descriptor(environment_id: str, label: str, os: str, arch: str, desktop: bool): String {
+    var platform = json.object()
+    platform.set("os", json.text(os))
+    platform.set("arch", json.text(arch))
+    var caps = json.object()
+    caps.set("repositoryIdentity", json.boolean(true))
+    caps.set("connectionProbe", json.boolean(true))
+    caps.set("threadSettlement", json.boolean(true))
+    caps.set("threadSnooze", json.boolean(true))
+    if desktop {
+        caps.set("serverSelfUpdate", json.text("desktop-managed"))
+    }
+    var v = json.object()
+    v.set("environmentId", json.text(environment_id))
+    v.set("label", json.text(label))
+    v.set("platform", platform)
+    v.set("serverVersion", json.text(SERVER_VERSION))
+    v.set("capabilities", caps)
+    return v.to_json()
+}
+
+test "the descriptor has Node's shape and order" {
+    assert descriptor("e-1", "Mac", "darwin", "arm64", true) == "\{\"environmentId\":\"e-1\",\"label\":\"Mac\",\"platform\":\{\"os\":\"darwin\",\"arch\":\"arm64\"\},\"serverVersion\":\"{SERVER_VERSION}\",\"capabilities\":\{\"repositoryIdentity\":true,\"connectionProbe\":true,\"threadSettlement\":true,\"threadSnooze\":true,\"serverSelfUpdate\":\"desktop-managed\"\}\}"
+}
+
+test "machine-info is read as Node reads it" {
+    assert machine_info_value("# x\nPRETTY_HOSTNAME=\"Ada's Laptop\"\nCHASSIS=laptop\n", "PRETTY_HOSTNAME") == Some("Ada's Laptop".copy())
+    assert machine_info_value("PRETTY_HOSTNAME=plain", "PRETTY_HOSTNAME") == Some("plain".copy())
+    assert machine_info_value("PRETTY_HOSTNAME=''", "PRETTY_HOSTNAME") == None
+    assert machine_info_value("OTHER=1", "PRETTY_HOSTNAME") == None
+}
+
+test "the environment id is made once and kept" {
+    const dir = file_temp()
+    const p = path.join(dir, "environment-id")
+    const first = environment_id(p)?
+    assert first.len == 36
+    assert environment_id(p)? == first
+    assert fs.read_text(p)? == "{first}\n"
+    fs.write_text(p, "  kept-id \n")?
+    assert environment_id(p)? == "kept-id"
+}
+
+@blocking
+fn file_temp(): String {
+    const root = process.output_blocking("mktemp", ["-d"]).ok() ?? panic("mktemp failed")
+    return root.trim().copy()
+}
+
+test "this machine is described" {
+    const (os, arch) = platform()
+    assert os == "linux" || os == "darwin"
+    assert arch == "x64" || arch == "arm64"
+    assert label(os, "/home/someone").len > 0
+}

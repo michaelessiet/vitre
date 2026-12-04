@@ -1,0 +1,155 @@
+//! What the Node server's workspace errors carry: their causes as Effect serializes an error
+//! (`{ name, message, cause? }`), Node's own system errors (`ENOENT: no such file or
+//! directory, realpath '/x'`), Effect's `PlatformError` around them, and Node's `path`
+//! functions the workspace code uses (`resolve`, `relative`).
+import file
+import json
+import os
+import path
+
+/// An error as Effect's `Schema.Defect()` sends it.
+pub fn cause(name: str, message: str, inner: json.Value?): json.Value {
+    var v = json.object()
+    v.set("name", json.text(name))
+    v.set("message", json.text(message))
+    if const c = inner {
+        v.set("cause", c.copy())
+    }
+    return v
+}
+
+/// The reason at the end of a Uni error: `cannot read "x": No such file or directory`.
+fn reason_of(e: Error): String {
+    const m = e.message
+    var i = m.len - 1
+    while i > 0 {
+        if m[i] == ' ' && m[i - 1] == ':' {
+            return m[i + 1..m.len].copy()
+        }
+        i -= 1
+    }
+    return m.copy()
+}
+
+/// The errno code and libuv's description of a Uni error's reason.
+pub fn errno(e: Error): (String, String) {
+    const r = reason_of(e)
+    const known = [
+        ("No such file or directory", "ENOENT", "no such file or directory"),
+        ("Permission denied", "EACCES", "permission denied"),
+        ("Operation not permitted", "EPERM", "operation not permitted"),
+        ("File exists", "EEXIST", "file already exists"),
+        ("Not a directory", "ENOTDIR", "not a directory"),
+        ("Is a directory", "EISDIR", "illegal operation on a directory"),
+        ("Directory not empty", "ENOTEMPTY", "directory not empty"),
+        ("Too many levels of symbolic links", "ELOOP", "too many symbolic links encountered"),
+        ("Read-only file system", "EROFS", "read-only file system"),
+        ("No space left on device", "ENOSPC", "no space left on device"),
+        ("Device or resource busy", "EBUSY", "resource busy or locked"),
+        ("Invalid cross-device link", "EXDEV", "cross-device link not permitted"),
+        ("File name too long", "ENAMETOOLONG", "name too long"),
+        ("Input/output error", "EIO", "i/o error"),
+    ]
+    for (text, code, uv) in known {
+        if r == text {
+            return (code.copy(), uv.copy())
+        }
+    }
+    return ("EIO".copy(), r.to_lower())
+}
+
+/// Node's error for a failed system call, as its message reads.
+pub fn system(e: Error, syscall: str, p: str, dest: str = ""): json.Value {
+    const (code, uv) = errno(e)
+    const target = if dest.len > 0 { "'{p}' -> '{dest}'" } else { "'{p}'" }
+    return cause("Error", "{code}: {uv}, {syscall} {target}", None)
+}
+
+/// Effect's `PlatformError` for a `FileSystem` method that failed with `e`.
+pub fn platform(e: Error, method: str, p: str, syscall: str, dest: str = ""): json.Value {
+    const (code, _) = errno(e)
+    const reason = if code == "ENOENT" {
+        "NotFound"
+    } else if code == "EACCES" {
+        "PermissionDenied"
+    } else if code == "EEXIST" {
+        "AlreadyExists"
+    } else if code == "EISDIR" || code == "ENOTDIR" || code == "ELOOP" {
+        "BadResource"
+    } else if code == "EBUSY" {
+        "Busy"
+    } else {
+        "Unknown"
+    }
+    return cause("PlatformError", "{reason}: FileSystem.{method} ({p})", system(e, syscall, p, dest))
+}
+
+/// `os.homedir()`.
+pub fn home(): String {
+    return os.env("HOME") ?? "/".copy()
+}
+
+/// `expandHomePath` in `apps/server/src/workspace/WorkspacePaths.ts`.
+pub fn expand_home(input: str): String {
+    if input == "~" {
+        return home()
+    }
+    if input.starts_with("~/") || input.starts_with("~\\") {
+        return path.join(home(), input[2..input.len])
+    }
+    return input.copy()
+}
+
+/// Node's `path.resolve(a, b)`: `b` from `a`, `a` from the current directory, normalized,
+/// without `/` at the end.
+pub fn resolve(a: str, b: str = ""): String {
+    var base = a.copy()
+    if !path.is_absolute(base) {
+        const cwd = os.cwd() ?? "/".copy()
+        base = path.join(cwd, base)
+    }
+    if b.len > 0 {
+        base = path.join(base, b)
+    }
+    return path.normalize(base)
+}
+
+/// Node's `path.relative(from, to)` for absolute paths: `""` when they are the same.
+pub fn relative(from: str, to: str): String {
+    const a = resolve(from)
+    const b = resolve(to)
+    if a == b {
+        return String.new()
+    }
+    return path.relative(a, b) ?? b.copy()
+}
+
+/// `path.extname`: the extension with its dot, empty for none or a leading dot.
+pub fn extname(p: str): str {
+    return path.ext(path.base(p))
+}
+
+/// `fs.realpath`, as Node's error reads when it fails.
+@blocking
+pub fn real_path(p: str): Result<String, json.Value> {
+    return match file.real_path(p) {
+        Ok(r) => Ok(r),
+        Err(e) => Err(system(e, "realpath", p)),
+    }
+}
+
+test "system errors read as Node's" {
+    const e = error("cannot resolve \"/x\": No such file or directory")
+    assert system(e, "realpath", "/x").to_json() == "\{\"name\":\"Error\",\"message\":\"ENOENT: no such file or directory, realpath '/x'\"\}"
+    const exists = error("cannot create directory \"/a\": File exists")
+    assert platform(exists, "makeDirectory", "/a", "mkdir").get("message").as_text() == Some("AlreadyExists: FileSystem.makeDirectory (/a)".copy())
+}
+
+test "paths resolve and relate as Node's do" {
+    assert resolve("/a/b/", "../c") == "/a/c"
+    assert resolve("/a", "/abs") == "/abs"
+    assert relative("/a/b", "/a/b") == ""
+    assert relative("/a/b", "/a/b/c/d") == "c/d"
+    assert relative("/a/b", "/a/x") == "../x"
+    assert extname("a/b.tar.gz") == ".gz" && extname(".profile") == ""
+}

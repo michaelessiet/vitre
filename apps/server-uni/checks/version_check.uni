@@ -1,0 +1,14 @@
+// The descriptor's `serverVersion` is the Node server's: it must match
+// `apps/server/package.json`. Run from apps/server-uni by scripts/test.sh.
+import fs
+import json
+import web.environment
+
+fn main(): Result<void> {
+    const package = json.parse(fs.read_text("../server/package.json")?)?
+    const version = package.get("version").as_text() ?? return error("apps/server/package.json has no version")
+    if version != environment.SERVER_VERSION {
+        return error("web/environment.uni says {environment.SERVER_VERSION}, apps/server/package.json says {version}")
+    }
+    print("version: ok ({version})")
+}

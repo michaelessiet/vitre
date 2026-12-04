@@ -1,0 +1,85 @@
+//! Workspace roots and the paths inside them, as `apps/server/src/workspace/WorkspacePaths.ts`
+//! checks them: a root is resolved from `~` and the current directory and must be a
+//! directory; a path inside one must be relative and must not climb out of it.
+import file
+import json
+import workspace.node
+
+/// What checking a workspace root found.
+pub enum Root {
+    /// The root, resolved.
+    Found(path: String)
+    /// `WorkspaceRootNotExistsError`.
+    Missing(normalized: String)
+    /// `WorkspaceRootNotDirectoryError`.
+    NotDirectory(normalized: String)
+    /// `WorkspaceRootStatFailedError`, during `validate-existing`.
+    StatFailed(normalized: String, cause: json.Value)
+}
+
+/// `normalizeWorkspaceRoot` without `createIfMissing`.
+@blocking
+pub fn normalize_root(raw: str): Root {
+    const normalized = node.resolve(node.expand_home(raw.trim()))
+    match file.info(normalized) {
+        Ok(info) => {
+            if info.kind != file.Kind.Dir {
+                return Root.NotDirectory(normalized)
+            }
+            return Root.Found(normalized)
+        }
+        Err(e) => {
+            if file.is_not_found(e) {
+                return Root.Missing(normalized)
+            }
+            const c = node.platform(e, "stat", normalized, "stat")
+            return Root.StatFailed(normalized, c)
+        }
+    }
+}
+
+/// The tagged error a root that is not usable fails with (`WorkspacePaths` errors).
+pub fn root_error(raw: str, r: Root): json.Value? {
+    return match r {
+        Found(_) => None
+        Missing(n) => Some(node.cause("WorkspaceRootNotExistsError", "Workspace root does not exist: {n}", None))
+        NotDirectory(n) => Some(node.cause("WorkspaceRootNotDirectoryError", "Workspace root is not a directory: {n}", None))
+        StatFailed(n, c) => Some(node.cause("WorkspaceRootStatFailedError", "Failed to stat workspace root '{n}' during 'validate-existing'.", Some(c.copy())))
+    }
+}
+
+/// A path inside a root: where it is, and its path below the root with `/`.
+pub struct Inside {
+    pub absolute: String
+    pub relative: String
+}
+
+/// `resolveRelativePathWithinRoot`: `None` for a path that is absolute or is not strictly
+/// below the root (`WorkspacePathOutsideRootError`).
+pub fn within(root: str, rel: str): Inside? {
+    const trimmed = rel.trim()
+    if trimmed.starts_with("/") {
+        return None
+    }
+    const absolute = node.resolve(root, trimmed)
+    const r = node.relative(root, absolute)
+    if r.len == 0 || r == "." || r.starts_with("../") || r == ".." || r.starts_with("/") {
+        return None
+    }
+    return Inside { absolute: absolute, relative: r }
+}
+
+/// `WorkspacePathOutsideRootError`'s cause.
+pub fn outside_cause(rel: str): json.Value {
+    return node.cause("WorkspacePathOutsideRootError", "Workspace file path must be relative to the project root: {rel}", None)
+}
+
+test "paths inside a root" {
+    const a = within("/w", "src/a.txt")!
+    assert a.absolute == "/w/src/a.txt" && a.relative == "src/a.txt"
+    assert within("/w", "../x") == None
+    assert within("/w", ".") == None
+    assert within("/w", "/etc/passwd") == None
+    assert within("/w", "a/../../w2") == None
+    assert within("/w/", " a/./b ")!.relative == "a/b"
+}

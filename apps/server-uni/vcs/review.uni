@@ -1,0 +1,224 @@
+//! `review.getDiffPreview`: the changes of a working tree, and of its branch against the base
+//! branch, as unified diffs for the compact review surfaces (`ReviewService.getDiffPreview` in
+//! `apps/server/src/review/ReviewService.ts`, `getReviewDiffPreview` in
+//! `apps/server/src/vcs/GitVcsDriverCore.ts`).
+//!
+//! The working tree's diff is the tracked changes against HEAD and a diff of each untracked
+//! file against nothing, each cut at its cap; the branch's is `base...HEAD`. A diff that git
+//! cannot give is empty. Each carries the SHA-256 of its text, so that the app can tell when it
+//! changed. The folder must be in the server's workspace or under its worktrees.
+import auth.instant
+import crypto
+import encoding
+import json
+import vcs.git
+import vcs.git.{Git, Options, Out}
+import vcs.status
+import workspace.node
+
+const PATCH_MAX: i64 = 120000
+const UNTRACKED_DIFF_MAX: i64 = 80000
+const UNTRACKED_LIST_MAX: i64 = 120000
+
+/// What a preview asks for (`ReviewDiffPreviewInput`).
+pub struct Input {
+    pub cwd: String
+    pub base_ref: String? = None
+    pub ignore_whitespace: bool = false
+}
+
+/// Where the server lets a preview look: its own folder and its worktrees.
+pub struct Roots {
+    pub workspace: String
+    pub worktrees: String
+}
+
+/// `canonicalizePath`: resolved, then its real path if it has one.
+@blocking
+fn canonical(p: str): String {
+    const resolved = node.resolve(p)
+    return node.real_path(resolved).ok() ?? resolved.copy()
+}
+
+fn within(candidate: str, root: str): bool {
+    const rel = node.relative(root, candidate)
+    return rel == "" || (!rel.starts_with("..") && !rel.starts_with("/"))
+}
+
+/// `assertWorkspaceBoundCwd`: `None` when the folder may be previewed, else the error.
+pub async fn check_bound(roots: Roots, cwd: str): json.Value? {
+    const c = cwd.copy()
+    const w = roots.workspace.copy()
+    const t = roots.worktrees.copy()
+    const (candidate, workspace_root, worktrees_root) = await spawn(() => (canonical(c), canonical(w), canonical(t)))
+    if within(candidate, workspace_root) || within(candidate, worktrees_root) {
+        return None
+    }
+    var e = json.object()
+    e.set("_tag", json.text("VcsRepositoryDetectionError"))
+    e.set("operation", json.text("ReviewService.getDiffPreview"))
+    e.set("cwd", json.text(cwd))
+    e.set("detail", json.text("Review diff preview cwd must stay within the configured workspace root."))
+    return e
+}
+
+fn empty_preview(cwd: str): json.Value {
+    var v = json.object()
+    v.set("cwd", json.text(cwd))
+    v.set("generatedAt", json.text(instant.iso(instant.now_ms())))
+    v.set("sources", json.array())
+    return v
+}
+
+fn empty_out(): Out {
+    return Out { code: 0, stdout: String.new(), stderr: String.new(), stdout_truncated: false, stderr_truncated: false }
+}
+
+/// `splitNullSeparatedPaths`: a last path cut short by the cap is left out.
+pub fn split_paths(stdout: str, truncated: bool): List<String> {
+    var parts: List<String> = []
+    for p in stdout.split("\u{0}") {
+        parts.push(p.copy())
+    }
+    if truncated && parts.len > 0 && parts[parts.len - 1].len > 0 {
+        _ = parts.pop()
+    }
+    var out: List<String> = []
+    for p in parts {
+        if p.len > 0 {
+            out.push(p.copy())
+        }
+    }
+    return out
+}
+
+/// `readUntrackedReviewDiffs`: each untracked file as a new file, four at a time.
+async fn untracked_diffs(g: Git, cwd: str): (String, bool) {
+    const listed = match await git.run(g, "GitVcsDriver.readUntrackedReviewDiffs.list", cwd, ["ls-files", "--others", "--exclude-standard", "-z"], Options { max_output: UNTRACKED_LIST_MAX, marker: true }) {
+        Ok(o) => o,
+        Err(_) => return (String.new(), false),
+    }
+    const paths = split_paths(listed.stdout, listed.stdout_truncated)
+    if paths.len == 0 {
+        return (String.new(), listed.stdout_truncated)
+    }
+    var diffs: List<String> = []
+    var truncated = listed.stdout_truncated
+    var i = 0
+    while i < paths.len {
+        var tasks: List<Task<Result<Out, json.Value>>> = []
+        var k = i
+        while k < paths.len && k < i + 4 {
+            tasks.push(git.run(g, "GitVcsDriver.readUntrackedReviewDiffs.diff", cwd, ["diff", "--no-index", "--patch", "--minimal", "--", "/dev/null", paths[k].copy()], Options { allow_nonzero: true, max_output: UNTRACKED_DIFF_MAX, marker: true }))
+            k += 1
+        }
+        while tasks.len > 0 {
+            const t = tasks.remove(0)
+            match await t {
+                Ok(o) => {
+                    if o.stdout_truncated {
+                        truncated = true
+                    }
+                    if o.stdout.trim().len > 0 {
+                        diffs.push(o.stdout.copy())
+                    }
+                }
+                // One failure fails them all, and the working tree's diff is then without them.
+                Err(_) => return (String.new(), false),
+            }
+        }
+        i = k
+    }
+    return (diffs.join("\n"), truncated)
+}
+
+fn sha256_hex(text: str): String {
+    var bytes = List<u8>.new()
+    for b in text.bytes() {
+        bytes.push(b)
+    }
+    return encoding.hex(crypto.sha256(bytes))
+}
+
+fn source(id: str, title: str, base_ref: String?, head_ref: String?, diff: str, truncated: bool): json.Value {
+    var v = json.object()
+    v.set("id", json.text(id))
+    v.set("kind", json.text(id))
+    v.set("title", json.text(title))
+    v.set("baseRef", if const b = base_ref { json.text(b) } else { json.Value.Null })
+    v.set("headRef", if const h = head_ref { json.text(h) } else { json.Value.Null })
+    v.set("diff", json.text(diff))
+    v.set("diffHash", json.text(sha256_hex(diff)))
+    v.set("truncated", json.boolean(truncated))
+    return v
+}
+
+/// `review.getDiffPreview`.
+pub async fn preview(g: Git, roots: Roots, input: Input): Result<json.Value, json.Value> {
+    const cwd = input.cwd.copy()
+    if const e = await check_bound(roots, cwd) {
+        return Err(e)
+    }
+    if !(await status.is_repository(g, cwd)?) {
+        return Ok(empty_preview(cwd))
+    }
+    const d = await status.local_details(g, cwd)?
+    if !d.is_repo {
+        return Ok(empty_preview(cwd))
+    }
+    var base_ref = input.base_ref.copy()
+    if base_ref == None {
+        if const b = d.branch {
+            base_ref = (await status.base_branch(g, cwd, b)).ok() ?? None
+        }
+    }
+    var tracked_args: List<String> = ["diff", "--patch", "--minimal"]
+    if input.ignore_whitespace {
+        tracked_args.push("--ignore-all-space")
+    }
+    tracked_args.push("HEAD")
+    tracked_args.push("--")
+    const tracked = (await git.run(g, "GitVcsDriver.getReviewDiffPreview.dirtyTracked", cwd, tracked_args, Options { max_output: PATCH_MAX, marker: true })).ok() ?? empty_out()
+    const (untracked, untracked_truncated) = await untracked_diffs(g, cwd)
+    var parts: List<String> = []
+    for p in [git.trim_end(tracked.stdout), git.trim_end(untracked)] {
+        if p.len > 0 {
+            parts.push(p.copy())
+        }
+    }
+    const dirty = parts.join("\n")
+    var base_diff = String.new()
+    var base_truncated = false
+    if const b = base_ref {
+        if d.branch != None {
+            var args: List<String> = ["diff", "--patch", "--minimal"]
+            if input.ignore_whitespace {
+                args.push("--ignore-all-space")
+            }
+            args.push("{b}...HEAD")
+            const out = (await git.run(g, "GitVcsDriver.getReviewDiffPreview.base", cwd, args, Options { max_output: PATCH_MAX, marker: true })).ok() ?? empty_out()
+            base_diff = out.stdout.copy()
+            base_truncated = out.stdout_truncated
+        }
+    }
+    var sources = json.array()
+    sources.push(source("working-tree", "Dirty worktree", Some("HEAD".copy()), None, dirty, tracked.stdout_truncated || untracked_truncated))
+    const title = if const b = base_ref { "Against {b}" } else { "Against base branch".copy() }
+    sources.push(source("branch-range", title, base_ref.copy(), Some(d.branch.copy() ?? "HEAD".copy()), base_diff, base_truncated))
+    var v = json.object()
+    v.set("cwd", json.text(cwd))
+    v.set("generatedAt", json.text(instant.iso(instant.now_ms())))
+    v.set("sources", sources)
+    return Ok(v)
+}
+
+test "a cut list of paths drops the path it cut" {
+    assert split_paths("a\u{0}b c\u{0}", false) == ["a".copy(), "b c".copy()]
+    assert split_paths("a\u{0}b\u{0}par", true) == ["a".copy(), "b".copy()]
+    assert split_paths("a\u{0}", true) == ["a".copy()]
+}
+
+test "folders in the workspace or the worktrees may be previewed" {
+    assert within("/w/a", "/w") && within("/w", "/w") && !within("/x", "/w") && !within("/w2", "/w")
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

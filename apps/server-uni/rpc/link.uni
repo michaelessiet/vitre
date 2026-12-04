@@ -1,0 +1,165 @@
+//! What the tasks of one app connection share: the frames waiting to go to the app and to the
+//! Node child, the request ids, and the gateway's own requests to the child.
+//!
+//! A native method that needs something only Node has asks the child over the connection's
+//! upstream socket, under an id of the gateway's own (`Routes.open_internal`): the child's
+//! answers to it come back through `deliver` to the task that asked, never to the app.
+import json
+import proxy.routes.{Routes}
+import rpc.envelope
+
+/// A frame for the app, or the end of its connection.
+pub enum Outgoing {
+    Frame(text: String)
+    Close(code: i64)
+}
+
+/// The shared parts of one connection.
+pub struct Link {
+    /// Frames for the app, sent in order by one writer.
+    pub out: Channel<Outgoing>
+    /// Frames for the Node child, sent in order by one writer.
+    pub up: Channel<String>
+    pub ids: Mutex<Routes>
+    /// The gateway's own requests to the child: each id's messages go to its channel.
+    internal: Mutex<Map<String, Channel<String>>>
+    /// The native streams the app has open: Acks (`false`) and Interrupts (`true`) for each.
+    controls: Mutex<Map<String, Channel<bool>>>
+
+    /// Sends the app a frame.
+    pub fn send(self, own frame: String) {
+        if !self.out.is_closed() {
+            self.out.send(Outgoing.Frame(frame))
+        }
+    }
+
+    /// Asks the child, under a new id of the gateway's; its messages arrive on the channel,
+    /// each as the JSON of one message, and the channel closes after its `Exit`.
+    pub fn request(self, tag: str, payload: str): (String, Channel<String>) {
+        const id = self.ids.lock().open_internal()
+        const ch = Channel<String>.new()
+        self.internal.lock()[id.copy()] = ch
+        if !self.up.is_closed() {
+            self.up.send("\{\"_tag\":\"Request\",\"id\":{envelope.quote(id)},\"tag\":{envelope.quote(tag)},\"payload\":{payload},\"headers\":[]\}")
+        }
+        return (id, ch)
+    }
+
+    /// An `Ack` or `Interrupt` of one of the gateway's own streams.
+    pub fn control_upstream(self, id: str, interrupt: bool) {
+        if !self.up.is_closed() {
+            self.up.send("\{\"_tag\":\"{if interrupt { "Interrupt" } else { "Ack" }}\",\"requestId\":{envelope.quote(id)}\}")
+        }
+    }
+
+    /// Gives a message from the child to the gateway's request it answers; whether it was one.
+    pub fn deliver(self, id: str, own message: String, exit: bool): bool {
+        const ch = self.internal.lock().get(id).copy() ?? return false
+        ch.send(message)
+        if exit {
+            _ = self.internal.lock().remove(id)
+            self.ids.lock().close_internal(id)
+            ch.close()
+        }
+        return true
+    }
+
+    /// Registers a native stream; its controls arrive on the channel.
+    pub fn open_stream(self, id: str): Channel<bool> {
+        const ch = Channel<bool>.new()
+        self.controls.lock()[id.copy()] = ch
+        return ch
+    }
+
+    pub fn close_stream(self, id: str) {
+        if const ch = self.controls.lock().remove(id) {
+            ch.close()
+        }
+    }
+
+    /// An Ack or Interrupt from the app for a native stream; whether there was one.
+    pub fn control(self, id: str, interrupt: bool): bool {
+        const ch = self.controls.lock().get(id).copy() ?? return false
+        if !ch.is_closed() {
+            ch.send(interrupt)
+        }
+        return true
+    }
+
+    /// The connection ended: every native stream and request still waiting stops.
+    pub fn shut(self) {
+        const controls = self.controls.lock().copy()
+        for _, ch in controls {
+            ch.close()
+        }
+        const internal = self.internal.lock().copy()
+        for _, ch in internal {
+            ch.close()
+        }
+    }
+}
+
+pub fn new(own ids: Routes): Link {
+    return Link {
+        out: Channel<Outgoing>.new(),
+        up: Channel<String>.new(),
+        ids: Mutex.new(ids),
+        internal: Mutex.new(Map<String, Channel<String>>.new()),
+        controls: Mutex.new(Map<String, Channel<bool>>.new()),
+    }
+}
+
+/// What the child answered a request of the gateway's.
+pub enum Answer {
+    /// `exit._tag` was `Success`: the value.
+    Success(value: json.Value)
+    /// Anything else: the whole `exit`, to pass on.
+    Failure(exit: json.Value)
+}
+
+/// Asks the child and waits for its `Exit`.
+pub async fn call(link: Link, tag: String, payload: String): Answer {
+    const (_, ch) = link.request(tag, payload)
+    while const message = await ch.receive() {
+        const m = json.parse(message) ?? continue
+        if m.get("_tag").as_text() == Some("Exit".copy()) {
+            const exit = m.get("exit")
+            if exit.get("_tag").as_text() == Some("Success".copy()) {
+                return Answer.Success(exit.get("value"))
+            }
+            return Answer.Failure(exit)
+        }
+    }
+    return Answer.Failure(defect_exit("the Node server's connection closed"))
+}
+
+/// An `exit` failing with a defect.
+pub fn defect_exit(message: str): json.Value {
+    var reason = json.object()
+    reason.set("_tag", json.text("Die"))
+    reason.set("defect", json.text(message))
+    var cause = json.array()
+    cause.push(reason)
+    var exit = json.object()
+    exit.set("_tag", json.text("Failure"))
+    exit.set("cause", cause)
+    return exit
+}
+
+/// An `Exit` frame for the app carrying an `exit` as it is.
+pub fn exit_frame(request_id: str, own exit: json.Value): String {
+    var m = json.object()
+    m.set("_tag", json.text("Exit"))
+    m.set("requestId", json.text(request_id))
+    m.set("exit", exit)
+    return m.to_json()
+}
+
+/// A `Chunk` frame for the app.
+pub fn chunk_frame(request_id: str, own values: json.Value): String {
+    var m = json.object()
+    m.set("_tag", json.text("Chunk"))
+    m.set("requestId", json.text(request_id))
+    m.set("values", values)
+    return m.to_json()
+}

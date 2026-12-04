@@ -1,0 +1,60 @@
+// Sessions are stored in `auth_sessions` as the Node server stores them, and read back.
+// Run by scripts/test.sh: `uni run checks/sessions_check.uni` exits with 0 when it holds.
+import auth.client.{ClientMetadata}
+import auth.sessions
+
+// The table as migration 031 (`031_AuthAuthorizationScopes.ts`) makes it.
+const TABLE: str = """
+    CREATE TABLE auth_sessions (
+      session_id TEXT PRIMARY KEY,
+      subject TEXT NOT NULL,
+      scopes TEXT NOT NULL,
+      method TEXT NOT NULL,
+      client_label TEXT,
+      client_ip_address TEXT,
+      client_user_agent TEXT,
+      client_device_type TEXT NOT NULL DEFAULT 'unknown',
+      client_os TEXT,
+      client_browser TEXT,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_connected_at TEXT,
+      revoked_at TEXT
+    )
+    """
+
+fn check(ok: bool, what: str): Result<void> {
+    if !ok {
+        return error("failed: {what}")
+    }
+}
+
+async fn main(): Result<void> {
+    const repo = await sessions.open(":memory:")?
+    const made = await repo.db.exec(TABLE)?
+    await repo.create(sessions.NewSession {
+        session_id: "sid-1",
+        subject: "desktop-bootstrap",
+        scopes: ["orchestration:read", "access:write"],
+        method: "bearer-access-token",
+        client: ClientMetadata { label: Some("Vitre".copy()), device_type: "desktop" },
+        issued_at_ms: 1764702000123,
+        expires_at_ms: 1767294000123,
+    })?
+    const row = await repo.get("sid-1")? ?? return error("the session was not stored")
+    check(row.scopes == ["orchestration:read", "access:write"], "scopes read back")?
+    check(row.expires_at_ms == 1767294000123, "expiry read back")?
+    check(!row.revoked, "a new session is not revoked")?
+    const raw = await repo.db.query("SELECT scopes, issued_at, client_label, client_os, client_ip_address FROM auth_sessions")?
+    check(raw[0].text("scopes") == "[\"orchestration:read\",\"access:write\"]", "scopes stored as a JSON array")?
+    check(raw[0].text("issued_at") == "2025-12-02T19:00:00.123Z", "times stored as toISOString")?
+    check(raw[0].text("client_label") == "Vitre", "the client label stored")?
+    check(raw[0].is_null("client_os"), "a missing client field stored as NULL")?
+    check(raw[0].is_null("client_ip_address"), "an address not given is stored as NULL")?
+    const revoke = await repo.db.exec("UPDATE auth_sessions SET revoked_at = '2025-12-03T00:00:00.000Z'")?
+    const again = await repo.get("sid-1")? ?? return error("the session vanished")
+    check(again.revoked, "a revoked session reads as revoked")?
+    check(await repo.get("missing")? == None, "an unknown session is None")?
+    await repo.close()
+    print("sessions: ok")
+}

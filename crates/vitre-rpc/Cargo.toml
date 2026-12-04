@@ -26,3 +26,12 @@ name = "spike_rpc"
 
 [[example]]
 name = "spike_typed"
+
+[[example]]
+name = "spike_gateway"
+
+[[example]]
+name = "spike_config"
+
+[[example]]
+name = "spike_workspace"

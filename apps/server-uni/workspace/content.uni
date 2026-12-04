@@ -1,0 +1,362 @@
+//! `projects.searchContent`: search in the workspace's files with ripgrep, the same `rg` the
+//! Node server runs (`@vscode/ripgrep`), with the same arguments, as
+//! `apps/server/src/workspace/WorkspaceContentSearch.ts` does: ripgrep's `--json` events are read
+//! as they come, matches are kept up to the cap and ripgrep is stopped there, long lines are cut
+//! to a window around the match, and after 20 s what was found is the answer.
+import fs
+import json
+import os
+import path
+import process
+import time
+import workspace.files.{Reply}
+import workspace.node
+import workspace.paths
+
+const DEFAULT_MAX_RESULTS: i64 = 500
+const HARD_MAX_RESULTS: i64 = 2000
+const TIMEOUT_MS: i64 = 20000
+const MAX_LINE_CHARS: i64 = 500
+const WINDOW_LEAD_CHARS: i64 = 100
+
+/// What a search asks for (`ProjectSearchContentInput`).
+pub struct Input {
+    pub cwd: String
+    pub query: String
+    pub regex: bool = false
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub include_glob: String? = None
+    pub exclude_glob: String? = None
+    pub max_results: i64? = None
+}
+
+/// `ripgrepArguments`.
+pub fn arguments(input: Input): List<String> {
+    var args: List<String> = ["--json", "--no-config", "--max-columns", "10000"]
+    if !input.regex {
+        args.push("--fixed-strings")
+    }
+    args.push(if input.case_sensitive { "--case-sensitive" } else { "--smart-case" })
+    if input.whole_word {
+        args.push("--word-regexp")
+    }
+    if const g = input.include_glob {
+        args.push("--glob")
+        args.push(g.copy())
+    }
+    if const g = input.exclude_glob {
+        args.push("--glob")
+        args.push("!{g}")
+    }
+    args.push("--")
+    args.push(input.query.copy())
+    args.push(".")
+    return args
+}
+
+/// Where a package is, found as Node finds it from `dir`: in `node_modules` here or above.
+@blocking
+fn find_package(dir: str, name: str): String? {
+    var d = path.normalize(dir)
+    while true {
+        const candidate = path.join(path.join(d, "node_modules"), name)
+        if fs.is_dir(candidate) {
+            return node.real_path(candidate).ok() ?? candidate.copy()
+        }
+        if d == "/" || d == "." {
+            return None
+        }
+        d = path.dir(d).copy()
+    }
+    return None
+}
+
+/// The `rg` to run: `VITRE_GATEWAY_RG`; else `@vscode/ripgrep`'s, found from the Node server's
+/// entry as Node's `import("@vscode/ripgrep")` finds it (its `rgPath` is the binary of the
+/// package for this platform, `@vscode/ripgrep-<platform>-<arch>/bin/rg`); else `rg` on `PATH`.
+@blocking
+pub fn ripgrep_path(server_entry: str, platform: str, arch: str): String {
+    if const p = os.env("VITRE_GATEWAY_RG") {
+        return p
+    }
+    if server_entry.len > 0 {
+        if const pkg = find_package(path.dir(node.resolve(server_entry)), "@vscode/ripgrep") {
+            if const bin_pkg = find_package(path.dir(pkg), "@vscode/ripgrep-{platform}-{arch}") {
+                const rg = path.join(bin_pkg, "bin/rg")
+                if fs.exists(rg) {
+                    return rg
+                }
+            }
+        }
+    }
+    return "rg".copy()
+}
+
+/// The JavaScript length of each prefix of `text`: `units[i]` is the number of UTF-16 code
+/// units before byte `i`, for every byte that starts a character, and the text's length last.
+fn utf16_offsets(text: str): List<i64> {
+    var out = List<i64>.filled(0, text.len + 1)
+    var units = 0
+    var i = 0
+    for c in text.chars() {
+        const w = utf8_width(c)
+        for k in 0..w {
+            out[i + k] = units
+        }
+        i += w
+        units += if (c as i64) > 0xFFFF { 2 } else { 1 }
+    }
+    out[text.len] = units
+    return out
+}
+
+fn utf8_width(c: char): i64 {
+    const x = c as i64
+    return if x < 0x80 { 1 } else if x < 0x800 { 2 } else if x < 0x10000 { 3 } else { 4 }
+}
+
+/// The text of UTF-16 units `from` up to `to`.
+fn slice_utf16(text: str, from: i64, to: i64): String {
+    var out = String.new()
+    var units = 0
+    for c in text.chars() {
+        const w = if (c as i64) > 0xFFFF { 2 } else { 1 }
+        if units >= from && units + w <= to {
+            out.push_char(c)
+        }
+        units += w
+    }
+    return out
+}
+
+/// One match, as the contract sends it.
+struct Found {
+    path: String
+    line: i64
+    text: String
+    truncated: bool
+    start: i64
+    end: i64
+
+    fn to_json(self): json.Value {
+        var v = json.object()
+        v.set("path", json.text(self.path))
+        v.set("line", json.int(self.line))
+        v.set("lineText", json.text(self.text))
+        v.set("lineTruncated", json.boolean(self.truncated))
+        v.set("matchStart", json.int(self.start))
+        v.set("matchEnd", json.int(self.end))
+        return v
+    }
+}
+
+/// `parseRipgrepEventLine` with `normalizeMatchLine`.
+fn parse_event(line: str): List<Found> {
+    var out = List<Found>.new()
+    const v = json.parse(line).ok() ?? return out
+    if v.get("type").as_text() != Some("match".copy()) {
+        return out
+    }
+    const data = v.get("data")
+    const raw_path = data.get("path").get("text").as_text() ?? return out
+    const number = data.get("line_number").as_int() ?? return out
+    const raw_line = data.get("lines").get("text").as_text() ?? return out
+    var p = raw_path.replace("\\", "/")
+    if p.starts_with("./") {
+        p = p[2..p.len].copy()
+    }
+    const offsets = utf16_offsets(raw_line)
+    const total = offsets[raw_line.len]
+    var line_text = raw_line.copy()
+    if line_text.ends_with("\n") {
+        line_text = line_text[0..line_text.len - 1].copy()
+        if line_text.ends_with("\r") {
+            line_text = line_text[0..line_text.len - 1].copy()
+        }
+    }
+    const length = utf16_offsets(line_text)[line_text.len]
+    const subs = data.get("submatches")
+    for i in 0..subs.len() {
+        const s = subs.at(i)
+        const sb = s.get("start").as_int() ?? 0
+        const eb = s.get("end").as_int() ?? 0
+        const start_char = if sb <= 0 { 0 } else if sb >= raw_line.len { total } else { offsets[sb] }
+        const end_char = if eb <= 0 { 0 } else if eb >= raw_line.len { total } else { offsets[eb] }
+        const start = if start_char < length { start_char } else { length }
+        var end = if end_char > start { end_char } else { start }
+        if end > length {
+            end = length
+        }
+        if length <= MAX_LINE_CHARS {
+            out.push(Found { path: p.copy(), line: number, text: line_text.copy(), truncated: false, start: start, end: end })
+        } else {
+            const window_start = if start - WINDOW_LEAD_CHARS > 0 { start - WINDOW_LEAD_CHARS } else { 0 }
+            const window_end = if window_start + MAX_LINE_CHARS < length { window_start + MAX_LINE_CHARS } else { length }
+            const clipped_end = if end < window_end { end } else { window_end }
+            out.push(Found { path: p.copy(), line: number, text: slice_utf16(line_text, window_start, window_end), truncated: true, start: start - window_start, end: clipped_end - window_start })
+        }
+    }
+    return out
+}
+
+fn search_error(cwd: str, failure: str, inner_name: str, detail: str): Reply {
+    var e = json.object()
+    e.set("_tag", json.text("ProjectSearchContentError"))
+    e.set("cwd", json.text(cwd))
+    e.set("failure", json.text(failure))
+    e.set("detail", json.text(detail))
+    e.set("message", json.text("Failed to search workspace contents in '{cwd}'. {detail}"))
+    e.set("cause", node.cause(inner_name, detail, None))
+    return Reply.Failure(e)
+}
+
+fn tail(text: str, max: i64): String {
+    if text.len <= max {
+        return text.copy()
+    }
+    var i = text.len - max
+    while i < text.len && (text[i] & 0xC0) == 0x80 {
+        i += 1
+    }
+    return text[i..text.len].copy()
+}
+
+/// `projects.searchContent`.
+pub async fn search(input: Input, rg: str): Reply {
+    const raw = input.cwd.copy()
+    const root = match await spawn(() => paths.normalize_root(raw)) {
+        Found(p) => p,
+        r => {
+            const cause = paths.root_error(input.cwd, r) ?? json.object()
+            var e = json.object()
+            e.set("_tag", json.text("ProjectSearchContentError"))
+            e.set("cwd", json.text(input.cwd))
+            e.set("failure", json.text("workspace_root_not_found"))
+            const detail = cause.get("message").as_text() ?? "".copy()
+            e.set("detail", json.text(detail))
+            e.set("message", json.text("Failed to search workspace contents in '{input.cwd}'. {detail}"))
+            e.set("cause", cause)
+            return Reply.Failure(e)
+        }
+    }
+    var max = input.max_results ?? DEFAULT_MAX_RESULTS
+    if max > HARD_MAX_RESULTS {
+        max = HARD_MAX_RESULTS
+    }
+    var cmd = process.command(rg, arguments(input)).cwd(root).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).stderr(process.Stdio.Piped)
+    var child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return search_error(input.cwd, "search_spawn_failed", "WorkspaceContentSearchSpawnError", "Failed to launch the search process for workspace '{root}'."),
+    }
+    const err_pipe = child.stderr.copy()
+    const stderr_task = spawn_read(err_pipe)
+    var matches = List<Found>.new()
+    var files = Set<String>.new()
+    var truncated = false
+    var pending = List<u8>.new()
+    const deadline = time.now_ms() + TIMEOUT_MS
+    var done = false
+    while !done && !truncated {
+        const left = deadline - time.now_ms()
+        if left <= 0 {
+            truncated = true
+            _ = child.kill()
+            break
+        }
+        select {
+            const r = await child.stdout.read() => {
+                match r {
+                    Ok(bytes) => {
+                        if bytes.len == 0 {
+                            done = true
+                        }
+                        pending.extend(bytes)
+                        var start = 0
+                        for i in 0..pending.len {
+                            if pending[i] == 10 {
+                                const line = String.from_utf8_lossy(pending[start..i])
+                                start = i + 1
+                                for m in parse_event(line) {
+                                    if matches.len >= max {
+                                        truncated = true
+                                        _ = child.kill()
+                                        break
+                                    }
+                                    files.insert(m.path.copy())
+                                    matches.push(m.copy())
+                                }
+                                if truncated {
+                                    break
+                                }
+                            }
+                        }
+                        var rest = List<u8>.new()
+                        rest.extend(pending[start..pending.len])
+                        pending = rest
+                    }
+                    Err(_) => done = true,
+                }
+            }
+            await time.sleep(left) => {
+                // Partial results beat an error that found nothing.
+                truncated = true
+                _ = child.kill()
+            }
+        }
+    }
+    const status = await child.wait()
+    const stderr_text = tail(await stderr_task, 2000)
+    if !truncated {
+        const code = if const s = status.ok() { s.code } else { -1 }
+        const by_signal = if const s = status.ok() { s.signal != 0 } else { true }
+        if !(code == 0 || code == 1) {
+            const lowered = stderr_text.to_lower()
+            if code == 2 && (lowered.contains("regex parse error") || lowered.contains("error parsing glob")) {
+                const d = detail_head(stderr_text.trim())
+                return search_error(input.cwd, "invalid_pattern", "WorkspaceContentSearchInvalidPatternError", "Invalid search pattern for workspace '{root}': {d}")
+            }
+            const exit = if by_signal { "signal".copy() } else { "{code}" }
+            const d = detail_head(stderr_text.trim())
+            return search_error(input.cwd, "search_failed", "WorkspaceContentSearchFailedError", "Search process failed for workspace '{root}' (exit {exit}): {d}")
+        }
+    }
+    var out = json.array()
+    for m in matches {
+        out.push(m.to_json())
+    }
+    var v = json.object()
+    v.set("matches", out)
+    v.set("fileCount", json.int(files.len))
+    v.set("truncated", json.boolean(truncated))
+    return Reply.Value(v)
+}
+
+/// `detail.slice(0, 500)`: the first 500 UTF-16 units.
+fn detail_head(text: str): String {
+    return slice_utf16(text, 0, 500)
+}
+
+async fn spawn_read(p: process.Pipe): String {
+    const bytes = await p.read_all() ?? List<u8>.new()
+    return String.from_utf8_lossy(bytes)
+}
+
+test "ripgrep's arguments" {
+    const a = arguments(Input { cwd: "/w", query: "x(", regex: true, whole_word: true, include_glob: "*.ts", exclude_glob: "dist/**" })
+    assert a == ["--json", "--no-config", "--max-columns", "10000", "--smart-case", "--word-regexp", "--glob", "*.ts", "--glob", "!dist/**", "--", "x(", "."]
+    assert arguments(Input { cwd: "/w", query: "a", case_sensitive: true }).contains("--fixed-strings")
+}
+
+test "match events, with offsets in UTF-16 units and long lines windowed" {
+    const ev = "\{\"type\":\"match\",\"data\":\{\"path\":\{\"text\":\"./src/a.txt\"\},\"lines\":\{\"text\":\"é😀world\\n\"\},\"line_number\":2,\"submatches\":[\{\"match\":\{\"text\":\"wor\"\},\"start\":6,\"end\":9\}]\}\}"
+    const ms = parse_event(ev)
+    assert ms.len == 1
+    assert ms[0].path == "src/a.txt" && ms[0].line == 2 && ms[0].text == "é😀world"
+    assert ms[0].start == 3 && ms[0].end == 6
+    const long = "x".repeat(1000)
+    const ev2 = "\{\"type\":\"match\",\"data\":\{\"path\":\{\"text\":\"b\"\},\"lines\":\{\"text\":\"{long}\"\},\"line_number\":1,\"submatches\":[\{\"start\":600,\"end\":602\}]\}\}"
+    const w = parse_event(ev2)
+    assert w[0].truncated && w[0].start == 100 && w[0].end == 102 && w[0].text.len == 500
+    assert parse_event("\{\"type\":\"begin\"\}").len == 0
+}

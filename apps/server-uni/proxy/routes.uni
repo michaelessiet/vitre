@@ -1,0 +1,162 @@
+//! Request ids between one app connection and its upstream connection to the Node child.
+//!
+//! The gateway numbers the requests it forwards with ids of its own, and maps the child's
+//! answers back to the app's ids. With one upstream connection per app connection the ids
+//! would not clash today, but the gateway will make requests of its own to the child (a
+//! native method that still needs data only Node has), and later several app connections may
+//! share one upstream; both need ids the app cannot choose.
+import rpc.envelope
+
+pub struct Routes {
+    next_id: i64 = 1
+    /// Upstream id to the app's id, for every request still open.
+    to_client: Map<String, String> = Map<String, String>.new()
+    /// The app's id to the upstream id.
+    to_upstream: Map<String, String> = Map<String, String>.new()
+    /// Upstream ids of the gateway's own requests (`rpc/link.uni`).
+    internal: Set<String> = Set<String>.new()
+
+    /// A new upstream id for a request the app sent with `client_id`.
+    pub fn open(mut self, client_id: str): String {
+        const id = "{self.next_id}"
+        self.next_id += 1
+        if const old = self.to_upstream.get(client_id) {
+            const stale = old.copy()
+            _ = self.to_client.remove(stale)
+        }
+        self.to_client[id] = client_id.copy()
+        self.to_upstream[client_id] = id.copy()
+        return id
+    }
+
+    /// The upstream id of a request the app has open.
+    pub fn upstream_of(self, client_id: str): String? {
+        return self.to_upstream.get(client_id).copy()
+    }
+
+    /// The app's id for an upstream id.
+    pub fn client_of(self, upstream_id: str): String? {
+        return self.to_client.get(upstream_id).copy()
+    }
+
+    /// Forgets a request that has ended; its app id.
+    pub fn close(mut self, upstream_id: str): String? {
+        const client = self.to_client.remove(upstream_id)?
+        _ = self.to_upstream.remove(client)
+        return client
+    }
+
+    /// A new upstream id for a request the gateway makes itself.
+    pub fn open_internal(mut self): String {
+        const id = "{self.next_id}"
+        self.next_id += 1
+        _ = self.internal.insert(id.copy())
+        return id
+    }
+
+    /// Whether an upstream id is one of the gateway's own requests.
+    pub fn is_internal(self, upstream_id: str): bool {
+        return self.internal.contains(upstream_id)
+    }
+
+    /// Forgets one of the gateway's own requests.
+    pub fn close_internal(mut self, upstream_id: str) {
+        _ = self.internal.remove(upstream_id)
+    }
+
+    /// How many forwarded requests are open.
+    pub fn open_count(self): i64 {
+        return self.to_client.len
+    }
+}
+
+/// A message from the child for one of the gateway's own requests.
+pub struct Internal {
+    pub id: String
+    pub message: String
+    pub exit: bool
+}
+
+/// A frame from the child, split: what the app should get (request ids mapped back, finished
+/// requests forgotten), or `None` when nothing in it is for the app, as a `Pong` (the gateway
+/// answers the app's pings itself) or an answer to a request the app did not make; and the
+/// messages for the gateway's own requests.
+pub fn split(mut routes: Routes, frame: str): Result<(String?, List<Internal>)> {
+    const ms = envelope.messages(frame)?
+    var out: List<String> = []
+    var internal: List<Internal> = []
+    for m in ms {
+        const tag = m.tag(frame)
+        if tag == "Chunk" || tag == "Exit" {
+            const up = m.text(frame, "requestId") ?? continue
+            if routes.is_internal(up) {
+                internal.push(Internal { id: up.copy(), message: frame[m.span.start..m.span.end].copy(), exit: tag == "Exit" })
+                continue
+            }
+            const client = if tag == "Exit" { routes.close(up) } else { routes.client_of(up) }
+            if const id = client {
+                out.push(m.with_field(frame, "requestId", envelope.quote(id)))
+            }
+        } else if tag != "Pong" {
+            out.push(frame[m.span.start..m.span.end].copy())
+        }
+    }
+    if out.len == 0 {
+        return (None, internal)
+    }
+    if out.len == 1 {
+        return (out.pop(), internal)
+    }
+    return (Some("[{out.join(",")}]"), internal)
+}
+
+/// The part of a frame from the child that the app should get (`split`).
+pub fn to_client(mut routes: Routes, frame: str): Result<String?> {
+    const (client, _) = split(mut routes, frame)?
+    return client
+}
+
+test "ids are mapped both ways and forgotten at the end" {
+    var r = Routes {}
+    const a = r.open("1")
+    const b = r.open("2")
+    assert a != b
+    assert r.upstream_of("1") == Some(a.copy())
+    assert r.client_of(b) == Some("2".copy())
+    assert r.close(a) == Some("1".copy())
+    assert r.upstream_of("1") == None
+    assert r.open_count() == 1
+}
+
+test "the child's answers reach the app under its own ids" {
+    var r = Routes {}
+    const up = r.open("41")
+    const chunk = "\{\"_tag\":\"Chunk\",\"requestId\":\"{up}\",\"values\":[1,2.50]\}"
+    assert to_client(mut r, chunk)? == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"41\",\"values\":[1,2.50]\}")
+    const exit = "\{\"_tag\":\"Exit\",\"requestId\":\"{up}\",\"exit\":\{\"_tag\":\"Success\",\"value\":null\}\}"
+    assert to_client(mut r, exit)? == Some("\{\"_tag\":\"Exit\",\"requestId\":\"41\",\"exit\":\{\"_tag\":\"Success\",\"value\":null\}\}")
+    assert r.open_count() == 0
+    // The request has ended: a late answer goes nowhere.
+    assert to_client(mut r, exit)? == None
+}
+
+test "connection-level messages pass, pongs do not" {
+    var r = Routes {}
+    assert to_client(mut r, "\{\"_tag\":\"Pong\"\}")? == None
+    assert to_client(mut r, "\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")? == Some("\{\"_tag\":\"Defect\",\"defect\":\"boom\"\}")
+    const a = r.open("7")
+    assert to_client(mut r, "[\{\"_tag\":\"Pong\"\},\{\"_tag\":\"Chunk\",\"requestId\":\"{a}\",\"values\":[]\}]")? == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[]\}")
+}
+
+test "answers to the gateway's own requests are kept apart" {
+    var r = Routes {}
+    const app = r.open("5")
+    const mine = r.open_internal()
+    assert mine != app && r.is_internal(mine) && !r.is_internal(app)
+    const frame = "[\{\"_tag\":\"Chunk\",\"requestId\":\"{mine}\",\"values\":[1]\},\{\"_tag\":\"Chunk\",\"requestId\":\"{app}\",\"values\":[2]\}]"
+    const (client, internal) = split(mut r, frame)?
+    assert client == Some("\{\"_tag\":\"Chunk\",\"requestId\":\"5\",\"values\":[2]\}".copy())
+    assert internal.len == 1 && internal[0].id == mine && !internal[0].exit
+    r.close_internal(mine)
+    assert !r.is_internal(mine)
+}

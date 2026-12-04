@@ -1,0 +1,162 @@
+//! The gateway's HTTP side: the routes it answers itself, the `/ws` upgrade, and every other
+//! request passed to the Node child. The answers follow `apps/server/src/auth/http.ts` and
+//! `packages/contracts/src/environmentHttp.ts`.
+import assets.access
+import auth.client
+import auth.service.{Auth, Failure}
+import auth.service
+import config.store.{Store}
+import crypto
+import encoding
+import http
+import json
+import proxy.forward.{Upstream}
+import rpc.connection
+import vcs.service.{Vcs}
+import workspace.service.{Workspace}
+
+/// What every handler shares. It does not change once the gateway is serving.
+pub struct Gateway {
+    pub auth: Auth
+    pub upstream: Upstream
+    /// The JSON of `GET /.well-known/t3/environment`.
+    pub descriptor: String
+    /// Logs where each RPC request goes (`VITRE_GATEWAY_TRACE=1`).
+    pub trace: bool
+    /// The settings and keybindings files (`config/store.uni`).
+    pub config: Store
+    /// The workspace methods' indexes and watches, and the asset signing (slice 3).
+    pub workspace: Workspace
+    /// The VCS methods' status caches and streams (slice 4).
+    pub vcs: Vcs
+}
+
+/// The router: native routes first, the Node child for the rest.
+pub fn router(gw: shared Gateway): http.Router {
+    var r = http.Router {}
+    r.use((req, next) => guard(req, next, gw))
+    r.get("/.well-known/t3/environment", (req) => environment(req, gw))
+    r.post("/oauth/token", (req) => token(req, gw))
+    r.post("/api/auth/websocket-ticket", (req) => websocket_ticket(req, gw))
+    r.get("/api/assets/*rest", (req) => access.serve(gw.workspace.assets, req))
+    r.websocket_with_request("/ws", (req, ws) => connection.serve(req, ws, gw))
+    r.otherwise((req) => gw.upstream.forward(req))
+    return r
+}
+
+/// A trace id for an error body, as Effect's span ids look: 32 hexadecimal digits.
+fn trace_id(): String {
+    return encoding.hex(crypto.random_bytes(16))
+}
+
+/// The JSON body of one of the contract's HTTP errors.
+pub fn error_body(tag: str, code: str, reason: str): json.Value {
+    var v = json.object()
+    v.set("_tag", json.text(tag))
+    v.set("code", json.text(code))
+    v.set("reason", json.text(reason))
+    v.set("traceId", json.text(trace_id()))
+    return v
+}
+
+/// The response for a refusal. `internal_reason` is the `EnvironmentInternalErrorReason` of
+/// the endpoint.
+pub fn failure_response(f: Failure, internal_reason: str): http.Response {
+    return match f {
+        MissingCredential => http.json(401, error_body("EnvironmentAuthInvalidError", "auth_invalid", "missing_credential")),
+        InvalidCredential(_) => http.json(401, error_body("EnvironmentAuthInvalidError", "auth_invalid", "invalid_credential")),
+        InvalidScope => http.json(400, error_body("EnvironmentRequestInvalidError", "invalid_request", "invalid_scope")),
+        ScopeNotGranted => http.json(400, error_body("EnvironmentRequestInvalidError", "invalid_request", "scope_not_granted")),
+        Internal(why) => {
+            eprint("[uni-gateway] {internal_reason}: {why}")
+            return http.json(500, error_body("EnvironmentInternalError", "internal_error", internal_reason))
+        }
+    }
+}
+
+/// Credentials are not cached anywhere (`CREDENTIAL_RESPONSE_HEADERS`).
+fn no_store(own res: http.Response): http.Response {
+    var r = res
+    r.headers["cache-control"] = "no-store".copy()
+    r.headers["pragma"] = "no-cache".copy()
+    return r
+}
+
+/// Refuses a `/ws` upgrade without a valid ticket or bearer token before the handshake, with
+/// the same 401 the Node server gives.
+///
+/// It also keeps the Node server's CORS policy (`browserApiCorsLayer`): preflight requests are
+/// the Node server's to answer, and every answer allows any origin, as the packaged desktop
+/// server's do.
+async fn guard(req: http.Request, next: http.Next, gw: shared Gateway): http.Response {
+    if req.method == "OPTIONS" {
+        return await gw.upstream.forward(req)
+    }
+    var res = await admit(req, next, gw)
+    if res.header("access-control-allow-origin") == None && res.status != 101 {
+        res.headers["access-control-allow-origin"] = "*".copy()
+    }
+    return res
+}
+
+/// The response to a request, once a `/ws` upgrade has shown a credential.
+async fn admit(req: http.Request, next: http.Next, gw: shared Gateway): http.Response {
+    if req.path() == "/ws" && (req.header("upgrade") ?? "".copy()).to_lower() == "websocket" {
+        match await gw.auth.authenticate_upgrade(req.query("wsTicket"), req.header("authorization")) {
+            Ok(_) => {}
+            Err(f) => return failure_response(f, "internal_error"),
+        }
+    }
+    return await next.run(req)
+}
+
+async fn environment(req: http.Request, gw: shared Gateway): http.Response {
+    return http.respond(200, gw.descriptor, "application/json")
+}
+
+/// `POST /oauth/token`. The gateway exchanges the desktop bootstrap token itself; any other
+/// request (a pairing link, a DPoP proof, a body the schema refuses) is the Node server's to
+/// answer, with its own errors.
+async fn token(req: http.Request, gw: shared Gateway): http.Response {
+    const form_body = (req.header("content-type") ?? "".copy()).to_lower().starts_with("application/x-www-form-urlencoded")
+    if !form_body || req.header("dpop") != None {
+        return await gw.upstream.forward(req)
+    }
+    const tr = service.token_request(req.form()) ?? return await gw.upstream.forward(req)
+    if !gw.auth.is_desktop_token(tr.subject_token) {
+        return await gw.upstream.forward(req)
+    }
+    const meta = client.derive(req.header("user-agent"), tr.client_label.copy(), tr.client_device_type.copy(), tr.client_os.copy())
+    return match await gw.auth.exchange_desktop(tr, meta) {
+        Ok(v) => no_store(http.json(200, v)),
+        Err(f) => no_store(failure_response(f, "access_token_issuance_failed")),
+    }
+}
+
+/// `POST /api/auth/websocket-ticket` with a bearer token. Cookie and DPoP credentials are left
+/// to the Node server.
+async fn websocket_ticket(req: http.Request, gw: shared Gateway): http.Response {
+    const bearer = service.bearer_token(req.header("authorization")) ?? return await gw.upstream.forward(req)
+    return match await gw.auth.authenticate_bearer(bearer) {
+        Ok(s) => no_store(http.json(200, gw.auth.ticket_json(s.session_id))),
+        Err(f) => failure_response(f, "internal_error"),
+    }
+}
+
+test "refusals are answered with the contract's errors" {
+    const missing = failure_response(Failure.MissingCredential, "x")
+    assert missing.status == 401
+    const body = missing.json()?
+    assert body.get("_tag").as_text() == Some("EnvironmentAuthInvalidError".copy())
+    assert body.get("code").as_text() == Some("auth_invalid".copy())
+    assert body.get("reason").as_text() == Some("missing_credential".copy())
+    assert (body.get("traceId").as_text() ?? "".copy()).len == 32
+    assert failure_response(Failure.ScopeNotGranted, "x").json()?.get("reason").as_text() == Some("scope_not_granted".copy())
+    assert failure_response(Failure.InvalidScope, "x").status == 400
+}
+
+test "credential responses are not cached" {
+    const r = no_store(http.text(200, "ok"))
+    assert r.header("cache-control") == Some("no-store".copy())
+    assert r.header("pragma") == Some("no-cache".copy())
+}

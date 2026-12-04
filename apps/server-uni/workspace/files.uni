@@ -1,0 +1,455 @@
+//! Reading and changing workspace files: `projects.readFile`, `projects.writeFile`,
+//! `projects.mutateEntry` and `projects.copyEntry`, as
+//! `apps/server/src/workspace/WorkspaceFileSystem.ts` does them, with the same errors
+//! (`ProjectReadFileError` and the others, the failure context of `ws.ts` and the inner error
+//! as their cause).
+//!
+//! Everything here waits on files: async code calls it with `spawn`.
+import file
+import fs
+import json
+import path
+import workspace.node
+import workspace.paths
+
+/// `PROJECT_READ_FILE_MAX_BYTES`.
+pub const READ_MAX_BYTES: i64 = 1048576
+
+/// An answer: the method's value, or the error it fails with.
+pub enum Reply {
+    Value(value: json.Value)
+    Failure(error: json.Value)
+}
+
+/// `fileContentRevision` in `packages/shared/src/fileRevision.ts`: FNV-1a over the text's
+/// UTF-16 code units, as `"<length>:<hash in base 36>"`.
+pub fn revision(contents: str): String {
+    var hash: u64 = 2166136261
+    var units: i64 = 0
+    for c in contents.chars() {
+        const cp = c as u64
+        if cp > 0xFFFF {
+            const v = cp - 0x10000
+            hash = fnv_step(hash, 0xD800 + (v >> 10))
+            hash = fnv_step(hash, 0xDC00 + (v & 0x3FF))
+            units += 2
+        } else {
+            hash = fnv_step(hash, cp)
+            units += 1
+        }
+    }
+    return "{units}:{base36(hash)}"
+}
+
+fn fnv_step(hash: u64, unit: u64): u64 {
+    return ((hash ^ unit) * 16777619) & 0xFFFFFFFF
+}
+
+fn base36(n: u64): String {
+    if n == 0 {
+        return "0".copy()
+    }
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var out = List<u8>.new()
+    var x = n
+    while x > 0 {
+        out.push(digits[(x % 36) as i64])
+        x /= 36
+    }
+    out.reverse()
+    return String.from_utf8_lossy(out)
+}
+
+/// What `TextDecoder("utf-8")` makes of bytes: a byte order mark at the start goes, and what is
+/// not UTF-8 becomes U+FFFD.
+pub fn decode(bytes: [u8]): String {
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return String.from_utf8_lossy(bytes[3..bytes.len])
+    }
+    return String.from_utf8_lossy(bytes)
+}
+
+/// Why an operation failed: `projectFileFailureContext`'s fields, and the inner error.
+struct Failure {
+    failure: String
+    resolved_path: String? = None
+    resolved_root: String? = None
+    operation: String? = None
+    operation_path: String? = None
+    expected: String? = None
+    actual: String? = None
+    cause: json.Value
+}
+
+/// The method's own fields before the failure context, in its schema's order.
+struct Head {
+    tag: String
+    fields: List<(String, String)>
+    message: String
+}
+
+fn set_opt(mut v: json.Value, key: str, x: String?) {
+    if const s = x {
+        v.set(key, json.text(s))
+    }
+}
+
+fn tagged(h: Head, f: Failure, with_revisions: bool, before_failure: List<(String, String)> = []): json.Value {
+    var v = json.object()
+    v.set("_tag", json.text(h.tag))
+    for (k, x) in h.fields {
+        v.set(k, json.text(x))
+    }
+    for (k, x) in before_failure {
+        v.set(k, json.text(x))
+    }
+    v.set("failure", json.text(f.failure))
+    set_opt(mut v, "resolvedPath", f.resolved_path)
+    set_opt(mut v, "resolvedWorkspaceRoot", f.resolved_root)
+    set_opt(mut v, "operation", f.operation)
+    set_opt(mut v, "operationPath", f.operation_path)
+    if with_revisions {
+        set_opt(mut v, "expectedRevision", f.expected)
+        set_opt(mut v, "actualRevision", f.actual)
+    }
+    v.set("message", json.text(h.message))
+    v.set("cause", f.cause.copy())
+    return v
+}
+
+fn outside(rel: str): Failure {
+    return Failure { failure: "workspace_path_outside_root".copy(), cause: paths.outside_cause(rel) }
+}
+
+/// `WorkspaceFileSystemOperationError`.
+fn operation(root: str, rel: str, resolved: str, op: str, op_path: str, cause: json.Value): Failure {
+    return Failure {
+        failure: "operation_failed".copy(),
+        resolved_path: resolved.copy(),
+        operation: op.copy(),
+        operation_path: op_path.copy(),
+        cause: node.cause("WorkspaceFileSystemOperationError", "Workspace file operation '{op}' failed at '{op_path}' for resolved path '{resolved}' (requested as '{rel}' in '{root}').", Some(cause.copy())),
+    }
+}
+
+fn exists_failure(root: str, rel: str, resolved: str): Failure {
+    return Failure {
+        failure: "path_exists".copy(),
+        resolved_path: resolved.copy(),
+        cause: node.cause("WorkspaceEntryExistsError", "Workspace entry '{rel}' in '{root}' already exists.", None),
+    }
+}
+
+fn not_found_failure(root: str, rel: str, resolved: str): Failure {
+    return Failure {
+        failure: "path_not_found".copy(),
+        resolved_path: resolved.copy(),
+        cause: node.cause("WorkspaceEntryNotFoundError", "Workspace entry '{rel}' in '{root}' does not exist.", None),
+    }
+}
+
+// ---- projects.readFile
+
+fn read_head(cwd: str, rel: str): Head {
+    return Head { tag: "ProjectReadFileError".copy(), fields: [("cwd".copy(), cwd.copy()), ("relativePath".copy(), rel.copy())], message: "Failed to read workspace file '{rel}' in '{cwd}'." }
+}
+
+/// `projects.readFile`.
+@blocking
+pub fn read_file(cwd: str, rel: str): Reply {
+    const h = read_head(cwd, rel)
+    return match read_inner(cwd, rel) {
+        Ok(v) => Reply.Value(v.copy()),
+        Err(f) => Reply.Failure(tagged(h, f, false)),
+    }
+}
+
+@blocking
+fn read_inner(cwd: str, rel: str): Result<json.Value, Failure> {
+    const target = paths.within(cwd, rel) ?? return Err(outside(rel))
+    const real_root = match node.real_path(cwd) {
+        Ok(r) => r,
+        Err(c) => return Err(operation(cwd, rel, target.absolute, "realpath-workspace-root", cwd, c)),
+    }
+    const real_target = match node.real_path(target.absolute) {
+        Ok(r) => r,
+        Err(c) => return Err(operation(cwd, rel, target.absolute, "realpath-target", target.absolute, c)),
+    }
+    const r = node.relative(real_root, real_target)
+    if r.starts_with("../") || r == ".." || r.starts_with("/") {
+        return Err(Failure {
+            failure: "resolved_path_outside_root".copy(),
+            resolved_path: real_target.copy(),
+            resolved_root: real_root.copy(),
+            cause: node.cause("WorkspaceFilePathEscapeError", "Workspace file '{rel}' resolves outside workspace root '{cwd}': {real_target}", None),
+        })
+    }
+    var f = match file.open(real_target) {
+        Ok(f) => f,
+        Err(e) => return Err(operation(cwd, rel, real_target, "open", real_target, node.system(e, "open", real_target))),
+    }
+    const info = match f.info() {
+        Ok(i) => i,
+        Err(e) => return Err(operation(cwd, rel, real_target, "stat", real_target, node.system(e, "fstat", real_target))),
+    }
+    if info.kind != file.Kind.File {
+        return Err(Failure {
+            failure: "path_not_file".copy(),
+            resolved_path: real_target.copy(),
+            cause: node.cause("WorkspacePathNotFileError", "Workspace path '{rel}' in '{cwd}' is not a file: {real_target}", None),
+        })
+    }
+    const want = if info.size < READ_MAX_BYTES { info.size } else { READ_MAX_BYTES }
+    var bytes = List<u8>.new()
+    while bytes.len < want {
+        const piece = match f.read(want - bytes.len) {
+            Ok(p) => p,
+            Err(e) => return Err(operation(cwd, rel, real_target, "read", real_target, node.system(e, "read", real_target))),
+        }
+        if piece.len == 0 {
+            break
+        }
+        bytes.extend(piece)
+    }
+    if bytes.contains(0) {
+        return Err(Failure {
+            failure: "binary_file".copy(),
+            resolved_path: real_target.copy(),
+            cause: node.cause("WorkspaceBinaryFileError", "Workspace file '{rel}' in '{cwd}' is binary and cannot be previewed as text.", None),
+        })
+    }
+    const contents = decode(bytes)
+    var v = json.object()
+    v.set("relativePath", json.text(target.relative))
+    v.set("contents", json.text(contents))
+    v.set("byteLength", json.int(info.size))
+    v.set("truncated", json.boolean(info.size > READ_MAX_BYTES))
+    v.set("revision", json.text(revision(contents)))
+    return v
+}
+
+// ---- projects.writeFile
+
+/// `projects.writeFile`. `changed` is told the workspace changed, for the search index.
+@blocking
+pub fn write_file(cwd: str, rel: str, contents: str, base_revision: String?): Reply {
+    const h = Head { tag: "ProjectWriteFileError".copy(), fields: [("cwd".copy(), cwd.copy()), ("relativePath".copy(), rel.copy())], message: "Failed to write workspace file '{rel}' in '{cwd}'." }
+    return match write_inner(cwd, rel, contents, base_revision) {
+        Ok(v) => Reply.Value(v.copy()),
+        Err(f) => Reply.Failure(tagged(h, f, true)),
+    }
+}
+
+@blocking
+fn write_inner(cwd: str, rel: str, contents: str, base_revision: String?): Result<json.Value, Failure> {
+    const target = paths.within(cwd, rel) ?? return Err(outside(rel))
+    if const expected = base_revision {
+        match fs.read_bytes(target.absolute) {
+            Ok(bytes) => {
+                const end = if bytes.len < READ_MAX_BYTES { bytes.len } else { READ_MAX_BYTES }
+                const actual = revision(decode(bytes[0..end]))
+                if actual != expected {
+                    return Err(Failure {
+                        failure: "stale_revision".copy(),
+                        resolved_path: target.absolute.copy(),
+                        expected: expected.copy(),
+                        actual: actual.copy(),
+                        cause: node.cause("WorkspaceFileStaleRevisionError", "Workspace file '{rel}' in '{cwd}' changed on disk: expected revision '{expected}', found '{actual}'.", None),
+                    })
+                }
+            }
+            Err(e) => {
+                if file.is_not_found(e) {
+                    return Err(Failure {
+                        failure: "stale_revision".copy(),
+                        resolved_path: target.absolute.copy(),
+                        expected: expected.copy(),
+                        cause: node.cause("WorkspaceFileStaleRevisionError", "Workspace file '{rel}' in '{cwd}' no longer exists on disk (expected revision '{expected}').", None),
+                    })
+                }
+                return Err(operation(cwd, rel, target.absolute, "read", target.absolute, node.system(e, "open", target.absolute)))
+            }
+        }
+    }
+    const dir = path.dir(target.absolute).copy()
+    match make_dirs(dir) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, rel, target.absolute, "make-directory", dir, node.platform(e, "makeDirectory", dir, "mkdir"))),
+    }
+    match fs.write_text(target.absolute, contents) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, rel, target.absolute, "write-file", target.absolute, node.platform(e, "writeFile", target.absolute, "open"))),
+    }
+    var v = json.object()
+    v.set("relativePath", json.text(target.relative))
+    v.set("revision", json.text(revision(contents)))
+    return v
+}
+
+/// `mkdir -p`, failing as Node's does when a part of the path is a file.
+@blocking
+fn make_dirs(dir: str): Result<void> {
+    if fs.is_dir(dir) {
+        return
+    }
+    if fs.exists(dir) {
+        return error("cannot create directory \"{dir}\": File exists")
+    }
+    fs.create_dir(dir)?
+}
+
+// ---- projects.mutateEntry
+
+/// `projects.mutateEntry`: `create` (`kind` "file" or "directory"), `rename` (`to` is the new
+/// path) and `delete`.
+@blocking
+pub fn mutate_entry(tag: str, cwd: str, rel: str, kind: str, to: str): Reply {
+    var fields: List<(String, String)> = [("cwd".copy(), cwd.copy()), ("relativePath".copy(), rel.copy())]
+    if tag == "rename" {
+        fields.push(("toRelativePath".copy(), to.copy()))
+    }
+    const h = Head { tag: "ProjectMutateEntryError".copy(), fields: fields, message: "Failed to modify workspace entry '{rel}' in '{cwd}'." }
+    const r = if tag == "create" { create_inner(cwd, rel, kind) } else if tag == "rename" { rename_inner(cwd, rel, to) } else { delete_inner(cwd, rel) }
+    return match r {
+        Ok(v) => Reply.Value(v.copy()),
+        Err(f) => Reply.Failure(tagged(h, f, false)),
+    }
+}
+
+fn relative_result(rel: str): json.Value {
+    var v = json.object()
+    v.set("relativePath", json.text(rel))
+    return v
+}
+
+@blocking
+fn create_inner(cwd: str, rel: str, kind: str): Result<json.Value, Failure> {
+    const target = paths.within(cwd, rel) ?? return Err(outside(rel))
+    if fs.exists(target.absolute) || file.link_info(target.absolute).is_ok() {
+        return Err(exists_failure(cwd, rel, target.absolute))
+    }
+    const dir = if kind == "directory" { target.absolute.copy() } else { path.dir(target.absolute).copy() }
+    match make_dirs(dir) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, rel, target.absolute, "make-directory", dir, node.platform(e, "makeDirectory", dir, "mkdir"))),
+    }
+    if kind == "file" {
+        match fs.write_text(target.absolute, "") {
+            Ok(_) => {}
+            Err(e) => return Err(operation(cwd, rel, target.absolute, "write-file", target.absolute, node.platform(e, "writeFile", target.absolute, "open"))),
+        }
+    }
+    return relative_result(target.relative)
+}
+
+@blocking
+fn rename_inner(cwd: str, from: str, to: str): Result<json.Value, Failure> {
+    const source = paths.within(cwd, from) ?? return Err(outside(from))
+    const destination = paths.within(cwd, to) ?? return Err(outside(to))
+    if !fs.exists(source.absolute) {
+        return Err(not_found_failure(cwd, from, source.absolute))
+    }
+    if fs.exists(destination.absolute) {
+        return Err(exists_failure(cwd, to, destination.absolute))
+    }
+    const dir = path.dir(destination.absolute).copy()
+    match make_dirs(dir) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, to, destination.absolute, "make-directory", dir, node.platform(e, "makeDirectory", dir, "mkdir"))),
+    }
+    match fs.rename(source.absolute, destination.absolute) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, from, source.absolute, "rename", destination.absolute, node.platform(e, "rename", source.absolute, "rename", dest: destination.absolute))),
+    }
+    return relative_result(destination.relative)
+}
+
+@blocking
+fn delete_inner(cwd: str, rel: str): Result<json.Value, Failure> {
+    const target = paths.within(cwd, rel) ?? return Err(outside(rel))
+    if !fs.exists(target.absolute) {
+        return Err(not_found_failure(cwd, rel, target.absolute))
+    }
+    match file.remove_all(target.absolute) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(cwd, rel, target.absolute, "remove", target.absolute, node.platform(e, "remove", target.absolute, "rm"))),
+    }
+    return relative_result(target.relative)
+}
+
+// ---- projects.copyEntry
+
+/// `projects.copyEntry`.
+@blocking
+pub fn copy_entry(from_cwd: str, from: str, to_cwd: str, to: str, overwrite: bool): Reply {
+    const h = Head {
+        tag: "ProjectCopyEntryError".copy(),
+        fields: [("fromCwd".copy(), from_cwd.copy()), ("fromRelativePath".copy(), from.copy()), ("toCwd".copy(), to_cwd.copy()), ("toRelativePath".copy(), to.copy())],
+        message: "Failed to copy workspace entry '{from}' from '{from_cwd}' to '{to}' in '{to_cwd}'.",
+    }
+    return match copy_inner(from_cwd, from, to_cwd, to, overwrite) {
+        Ok(v) => Reply.Value(v.copy()),
+        Err(f) => Reply.Failure(tagged(h, f, false)),
+    }
+}
+
+@blocking
+fn copy_inner(from_cwd: str, from: str, to_cwd: str, to: str, overwrite: bool): Result<json.Value, Failure> {
+    const source = paths.within(from_cwd, from) ?? return Err(outside(from))
+    const destination = paths.within(to_cwd, to) ?? return Err(outside(to))
+    if !fs.exists(source.absolute) {
+        return Err(not_found_failure(from_cwd, from, source.absolute))
+    }
+    if !overwrite && fs.exists(destination.absolute) {
+        return Err(exists_failure(to_cwd, to, destination.absolute))
+    }
+    const dir = path.dir(destination.absolute).copy()
+    match make_dirs(dir) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(to_cwd, to, destination.absolute, "make-directory", dir, node.platform(e, "makeDirectory", dir, "mkdir"))),
+    }
+    match copy_tree(source.absolute, destination.absolute, overwrite) {
+        Ok(_) => {}
+        Err(e) => return Err(operation(to_cwd, to, destination.absolute, "copy", source.absolute, node.platform(e, "copy", source.absolute, "cp", dest: destination.absolute))),
+    }
+    return relative_result(destination.relative)
+}
+
+/// `fs.cp(from, to, { recursive: true, force })`: a directory with everything in it, files
+/// with their permissions, symbolic links as links. Without `force` an existing file is left.
+@blocking
+fn copy_tree(from: str, to: str, force: bool): Result<void> {
+    const info = file.link_info(from)?
+    if info.kind == file.Kind.Dir {
+        make_dirs(to)?
+        for name in fs.list_dir(from)? {
+            copy_tree(path.join(from, name), path.join(to, name), force)?
+        }
+        return
+    }
+    if file.link_info(to).is_ok() {
+        if !force {
+            return
+        }
+        if info.kind == file.Kind.Symlink {
+            fs.remove(to)?
+        }
+    }
+    if info.kind == file.Kind.Symlink {
+        file.symlink(file.read_link(from)?, to)?
+        return
+    }
+    _ = file.copy(from, to)?
+}
+
+test "revisions are fileContentRevision's" {
+    assert revision("hello\nworld\n") == "12:gzpdhl"
+    assert revision("x\n") == "2:1s78zqv"
+    assert revision("") == "0:ztntfp"
+    assert revision("é😀x") == "4:apra1n"
+}
+
+test "a byte order mark is dropped as TextDecoder drops it" {
+    const bytes: List<u8> = [0xEF, 0xBB, 0xBF, 'a']
+    assert decode(bytes) == "a"
+}

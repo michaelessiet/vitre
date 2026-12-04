@@ -1,0 +1,119 @@
+//! The `auth_sessions` table of `userdata/state.sqlite`, which the Node server creates in its
+//! migrations (`031_AuthAuthorizationScopes.ts`) and reads in
+//! `apps/server/src/persistence/AuthSessions.ts`. The gateway writes rows in the same form,
+//! so Node accepts the sessions it issues, and reads Node's rows to accept Node's.
+//!
+//! Times are `toISOString` text and `scopes` is a JSON array, as Node stores them; Node
+//! compares `expires_at` as text, so the form matters.
+import auth.client.{ClientMetadata}
+import auth.instant
+import json
+import sqlite
+
+/// What the gateway needs of a stored session.
+pub struct SessionRow {
+    pub session_id: String
+    pub subject: String
+    pub scopes: List<String>
+    pub method: String
+    pub expires_at_ms: i64
+    pub revoked: bool
+}
+
+pub struct NewSession {
+    pub session_id: String
+    pub subject: String
+    pub scopes: List<String>
+    pub method: String
+    pub client: ClientMetadata
+    pub issued_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+fn optional_text(v: String?): sqlite.Value {
+    if const t = v {
+        return sqlite.text(t)
+    }
+    return sqlite.Value.Null
+}
+
+fn scopes_json(scopes: [String]): String {
+    var a = json.array()
+    for s in scopes {
+        a.push(json.text(s))
+    }
+    return a.to_json()
+}
+
+/// The sessions table, through one connection that is shared by every request.
+pub struct Repository {
+    pub db: sqlite.Database
+
+    /// Inserts a new session, as `AuthSessionRepository.create` does.
+    pub async fn create(self, s: NewSession): Result<void> {
+        const params: List<sqlite.Value> = [
+            sqlite.text(s.session_id),
+            sqlite.text(s.subject),
+            sqlite.text(scopes_json(s.scopes)),
+            sqlite.text(s.method),
+            optional_text(s.client.label.copy()),
+            optional_text(s.client.ip_address.copy()),
+            optional_text(s.client.user_agent.copy()),
+            sqlite.text(s.client.device_type),
+            optional_text(s.client.os.copy()),
+            optional_text(s.client.browser.copy()),
+            sqlite.text(instant.iso(s.issued_at_ms)),
+            sqlite.text(instant.iso(s.expires_at_ms)),
+        ]
+        const done = await self.db.exec("""
+            INSERT INTO auth_sessions (
+              session_id, subject, scopes, method, client_label, client_ip_address,
+              client_user_agent, client_device_type, client_os, client_browser, issued_at,
+              expires_at, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """, params)?
+    }
+
+    /// The session with this id, if there is one, revoked or not.
+    pub async fn get(self, session_id: str): Result<SessionRow?> {
+        const params: List<sqlite.Value> = [sqlite.text(session_id)]
+        const rows = await self.db.query("""
+            SELECT session_id, subject, scopes, method, expires_at, revoked_at
+            FROM auth_sessions WHERE session_id = ?
+            """, params)?
+        if rows.len == 0 {
+            return Ok(None)
+        }
+        const row = rows[0]
+        var scopes: List<String> = []
+        match json.parse(row.text("scopes"))? {
+            Array(items) => {
+                for item in items {
+                    scopes.push(item.as_text() ?? return error("session {session_id} has a scope that is not text"))
+                }
+            }
+            _ => return error("session {session_id} has scopes that are not a JSON array"),
+        }
+        return Some(SessionRow {
+            session_id: row.text("session_id"),
+            subject: row.text("subject"),
+            scopes: scopes,
+            method: row.text("method"),
+            expires_at_ms: instant.parse_iso(row.text("expires_at"))?,
+            revoked: !row.is_null("revoked_at"),
+        })
+    }
+
+    /// Closes the connection, after the statements asked for before.
+    pub async fn close(own self) {
+        await self.db.close()
+    }
+}
+
+/// Opens the database the Node server made and migrated. Node keeps it in WAL mode, so both
+/// processes may use it at once; a writer waits up to 5 s for the other, as Node's does.
+pub async fn open(db_path: str): Result<Repository> {
+    const db = await sqlite.open(db_path)?
+    const set = await db.exec("PRAGMA busy_timeout = 5000")?
+    return Repository { db: db }
+}

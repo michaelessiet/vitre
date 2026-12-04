@@ -1,0 +1,411 @@
+//! The RPC methods the gateway answers itself. Every other method goes to the Node child.
+//!
+//! Each method names the scope it needs, as `RPC_REQUIRED_SCOPE` in `apps/server/src/ws.ts`
+//! does; a session without it gets `EnvironmentAuthorizationError`. A later slice adds a method
+//! here by giving its tag, its scope and its handler, and the gateway stops forwarding it.
+//!
+//! `server.probe` is answered as its request is read. The others run as tasks of their own
+//! (`run`), since they wait on files or on the Node child: the settings and keybindings
+//! methods (`config/store.uni`), `server.getConfig`, which takes the providers, editors,
+//! environment and auth descriptors from Node's own answer and the settings and keybindings
+//! from the store, and the `subscribeServerConfig` stream.
+import auth.service.{Session}
+import config.keybindings
+import config.settings
+import config.store.{Store, Reply}
+import json
+import rpc.envelope
+import rpc.link
+import rpc.link.{Link, Answer}
+import vcs.service as vcs_service
+import vcs.service.{Vcs}
+import workspace.service
+import workspace.service.{Workspace}
+
+const READ: str = "orchestration:read"
+const OPERATE: str = "orchestration:operate"
+
+/// The native methods of slices 1 and 2, each as its tag and the scope a session needs to call
+/// it, in the order of `packages/contracts/src/rpc.ts`; slice 3's are `workspace.service.METHODS`
+/// and slice 4's `vcs.service.METHODS`.
+const METHODS: [(str, str); 7] = [
+    ("server.probe", READ),
+    ("server.getConfig", READ),
+    ("server.upsertKeybinding", OPERATE),
+    ("server.removeKeybinding", OPERATE),
+    ("server.getSettings", READ),
+    ("server.updateSettings", OPERATE),
+    ("subscribeServerConfig", READ),
+]
+
+/// The scope a native method needs, or `None` for a method the gateway forwards.
+fn scope_of(tag: str): str? {
+    const all = METHODS
+    for (t, scope) in all {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    const workspace_methods = service.METHODS
+    for (t, scope) in workspace_methods {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    const vcs_methods = vcs_service.METHODS
+    for (t, scope) in vcs_methods {
+        if t == tag {
+            return Some(scope)
+        }
+    }
+    return None
+}
+
+/// Whether the gateway answers this method itself.
+pub fn handles(tag: str): bool {
+    return scope_of(tag) != None
+}
+
+/// Whether the method is answered at once, as its request is read (`answer`), rather than by
+/// a task (`run`).
+pub fn is_immediate(tag: str): bool {
+    return tag == "server.probe"
+}
+
+/// The tags of the native methods.
+pub fn tags(): List<String> {
+    var out: List<String> = []
+    const all = METHODS
+    for (t, _) in all {
+        out.push(t.copy())
+    }
+    const workspace_methods = service.METHODS
+    for (t, _) in workspace_methods {
+        out.push(t.copy())
+    }
+    const vcs_methods = vcs_service.METHODS
+    for (t, _) in vcs_methods {
+        out.push(t.copy())
+    }
+    return out
+}
+
+/// `EnvironmentAuthorizationError` in `packages/contracts/src/auth.ts`.
+fn authorization_error(scope: str): json.Value {
+    var e = json.object()
+    e.set("_tag", json.text("EnvironmentAuthorizationError"))
+    e.set("message", json.text("The authenticated token is missing required scope: {scope}."))
+    e.set("requiredScope", json.text(scope))
+    return e
+}
+
+/// The `Exit` frame answering a request for an immediate native method.
+pub fn answer(request_id: str, tag: str, payload: json.Value, session: Session): String {
+    const scope = scope_of(tag) ?? return envelope.exit_defect(request_id, "Unknown request tag: {tag}")
+    if !session.has_scope(scope) {
+        return envelope.exit_failure(request_id, authorization_error(scope))
+    }
+    if tag == "server.probe" {
+        return envelope.exit_success(request_id, probe(payload))
+    }
+    return envelope.exit_defect(request_id, "Unknown request tag: {tag}")
+}
+
+/// `server.probe`: an authenticated round trip that touches nothing else, answered `{}`
+/// (`ServerProbeSuccess`). The app uses it to tell a live connection from a stale one.
+fn probe(payload: json.Value): json.Value {
+    return json.object()
+}
+
+/// What a method's task needs.
+pub struct Context {
+    pub session: Session
+    pub store: Store
+    pub link: Link
+    pub workspace: Workspace
+    pub vcs: Vcs
+}
+
+fn reply_frame(request_id: str, own r: Reply): String {
+    return match r {
+        Value(v) => envelope.exit_success(request_id, v.copy()),
+        Failure(e) => envelope.exit_failure(request_id, e.copy()),
+    }
+}
+
+/// Runs a native method that waits, and sends the app its answer. The payload is checked
+/// before the scope, as Node's RPC server decodes it before the handler runs.
+pub async fn run(ctx: Context, own id: String, own tag: String, own payload: json.Value) {
+    const scope = scope_of(tag) ?? return ctx.link.send(envelope.exit_defect(id, "Unknown request tag: {tag}"))
+    if tag == "server.updateSettings" {
+        const patch = match settings.decode_payload(payload) {
+            Ok(p) => p,
+            Err(e) => return ctx.link.send(envelope.exit_defect(id, e.message)),
+        }
+        if !ctx.session.has_scope(scope) {
+            return ctx.link.send(envelope.exit_failure(id, authorization_error(scope)))
+        }
+        const s = ctx.store.copy()
+        const r = await spawn(() => s.update_settings(patch))
+        return ctx.link.send(reply_frame(id, r))
+    }
+    if tag == "server.upsertKeybinding" || tag == "server.removeKeybinding" {
+        const r = match keybindings.decode_rule(payload, "") {
+            Ok(r) => r,
+            Err(e) => return ctx.link.send(envelope.exit_defect(id, e.message)),
+        }
+        var replace: keybindings.Rule? = None
+        if tag == "server.upsertKeybinding" && payload.has("replace") {
+            replace = match keybindings.decode_rule(payload.get("replace"), "[\"replace\"]") {
+                Ok(t) => Some(t),
+                Err(e) => return ctx.link.send(envelope.exit_defect(id, e.message)),
+            }
+        }
+        if !ctx.session.has_scope(scope) {
+            return ctx.link.send(envelope.exit_failure(id, authorization_error(scope)))
+        }
+        const s = ctx.store.copy()
+        const upsert = tag == "server.upsertKeybinding"
+        const answer = await spawn(() => if upsert { s.upsert_keybinding(r, replace) } else { s.remove_keybinding(r) })
+        return ctx.link.send(reply_frame(id, answer))
+    }
+    if !ctx.session.has_scope(scope) {
+        return ctx.link.send(envelope.exit_failure(id, authorization_error(scope)))
+    }
+    if tag == "projects.subscribeWorkspaceChanges" {
+        await service.changes_stream(ctx.workspace, ctx.link, id, payload)
+        return
+    }
+    if tag.starts_with("projects.") || tag == "filesystem.browse" || tag == "assets.createUrl" {
+        await service.answer(ctx.workspace, ctx.link, id, tag, payload)
+        return
+    }
+    if vcs_service.handles(tag) {
+        await vcs_service.answer(ctx.vcs, ctx.link, id, tag, payload)
+        return
+    }
+    if tag == "server.getSettings" {
+        const s = ctx.store.copy()
+        const r = await spawn(() => s.client_settings())
+        return ctx.link.send(reply_frame(id, r))
+    }
+    if tag == "server.getConfig" {
+        match await config(ctx) {
+            Success(v) => ctx.link.send(envelope.exit_success(id, v.copy())),
+            Failure(exit) => ctx.link.send(link.exit_frame(id, exit.copy())),
+        }
+        return
+    }
+    if tag == "subscribeServerConfig" {
+        await config_stream(ctx, id)
+        return
+    }
+    ctx.link.send(envelope.exit_defect(id, "Unknown request tag: {tag}"))
+}
+
+/// The keybindings state and the settings for the app, read together.
+struct Local {
+    keybindings: Reply
+    settings: Reply
+}
+
+@blocking
+fn read_local(s: Store): Local {
+    return Local { keybindings: s.keybindings_state(), settings: s.client_settings() }
+}
+
+/// Node's config with the parts the gateway owns put in, in their places
+/// (`loadServerConfig` in `apps/server/src/ws.ts`): an answer, or the `exit` to fail with.
+fn merge_config(own node: json.Value, local: Local): Answer {
+    var out = node
+    match local.keybindings {
+        Value(k) => {
+            out.set("keybindings", k.get("keybindings"))
+            out.set("issues", k.get("issues"))
+        }
+        Failure(e) => return Answer.Failure(failure_exit(e)),
+    }
+    match local.settings {
+        Value(s) => out.set("settings", s.copy()),
+        Failure(e) => return Answer.Failure(failure_exit(e)),
+    }
+    return Answer.Success(out)
+}
+
+fn failure_exit(e: json.Value): json.Value {
+    var reason = json.object()
+    reason.set("_tag", json.text("Fail"))
+    reason.set("error", e.copy())
+    var cause = json.array()
+    cause.push(reason)
+    var exit = json.object()
+    exit.set("_tag", json.text("Failure"))
+    exit.set("cause", cause)
+    return exit
+}
+
+/// `server.getConfig`: the environment, auth, cwd, providers, editors and observability
+/// from the Node child (an upstream request), the keybindings and settings from the store.
+async fn config(ctx: Context): Answer {
+    const s = ctx.store.copy()
+    const local = spawn(() => read_local(s))
+    const node = await link.call(ctx.link, "server.getConfig".copy(), "\{\}".copy())
+    const mine = await local
+    return match node {
+        Success(cfg) => merge_config(cfg.copy(), mine),
+        Failure(exit) => Answer.Failure(exit.copy()),
+    }
+}
+
+/// The values of a chunk of Node's config stream that the app should get: its snapshot with
+/// the gateway's keybindings and settings in it, and its provider statuses and plan limits.
+/// Its own settings and keybindings events are left out: the gateway sends its own.
+async fn filter_values(ctx: Context, values: json.Value): Result<json.Value> {
+    var out = json.array()
+    for i in 0..values.len() {
+        const v = values.at(i)
+        const kind = v.get("type").as_text() ?? "".copy()
+        if kind == "settingsUpdated" || kind == "keybindingsUpdated" {
+            continue
+        }
+        if kind == "snapshot" {
+            const s = ctx.store.copy()
+            const local = await spawn(() => read_local(s))
+            match merge_config(v.get("config"), local) {
+                Success(cfg) => {
+                    var snap = v.copy()
+                    snap.set("config", cfg.copy())
+                    out.push(snap)
+                }
+                Failure(exit) => return error(exit.to_json()),
+            }
+            continue
+        }
+        out.push(v.copy())
+    }
+    return out
+}
+
+/// `subscribeServerConfig`, paced by the app's Acks: one chunk, then nothing until it is
+/// acknowledged. The gateway subscribes to Node's stream for provider statuses and plan
+/// limits (acknowledging each of its chunks at once) and to the store for settings and
+/// keybindings changes, and gives the app both in the order they came.
+async fn config_stream(ctx: Context, id: String) {
+    const controls = ctx.link.open_stream(id)
+    const events = ctx.store.subscribe()
+    const (up_id, up) = ctx.link.request("subscribeServerConfig", "\{\}")
+    var queue = json.array()
+    var waiting_ack = false
+    var snapshot_sent = false
+    while true {
+        // Nothing goes before the snapshot.
+        if !waiting_ack && snapshot_sent && queue.len() > 0 {
+            ctx.link.send(link.chunk_frame(id, queue))
+            queue = json.array()
+            waiting_ack = true
+        }
+        select {
+            const m = await up.receive() => {
+                const text = m ?? break
+                const msg = json.parse(text) ?? continue
+                const tag = msg.get("_tag").as_text() ?? "".copy()
+                if tag == "Chunk" {
+                    ctx.link.control_upstream(up_id, false)
+                    match await filter_values(ctx, msg.get("values")) {
+                        Ok(vs) => {
+                            for i in 0..vs.len() {
+                                if vs.at(i).get("type").as_text() == Some("snapshot".copy()) {
+                                    // The snapshot goes first, ahead of changes already queued.
+                                    var q = json.array()
+                                    q.push(vs.at(i))
+                                    for j in 0..queue.len() {
+                                        q.push(queue.at(j))
+                                    }
+                                    queue = q
+                                    snapshot_sent = true
+                                } else {
+                                    queue.push(vs.at(i))
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            ctx.link.control_upstream(up_id, true)
+                            const exit = json.parse(e.message) ?? link.defect_exit(e.message)
+                            ctx.link.send(link.exit_frame(id, exit))
+                            break
+                        }
+                    }
+                } else if tag == "Exit" {
+                    ctx.link.send(link.exit_frame(id, msg.get("exit")))
+                    break
+                }
+            }
+            const e = await events.receive() => {
+                const text = e ?? continue
+                if const ev = json.parse(text).ok() {
+                    queue.push(ev)
+                }
+            }
+            const c = await controls.receive() => {
+                if const interrupt = c {
+                    if interrupt {
+                        // Node answers the Interrupt with an interrupted Exit, which is passed on.
+                        ctx.link.control_upstream(up_id, true)
+                    } else {
+                        waiting_ack = false
+                    }
+                } else {
+                    // The app's connection ended.
+                    ctx.link.control_upstream(up_id, true)
+                    break
+                }
+            }
+        }
+    }
+    events.close()
+    ctx.link.close_stream(id)
+}
+
+fn session_with(scopes: [str]): Session {
+    var s: List<String> = []
+    for x in scopes {
+        s.push(x.copy())
+    }
+    return Session { session_id: "s", subject: "desktop-bootstrap", method: "bearer-access-token", scopes: s }
+}
+
+test "the slice's methods are answered here, and other methods are not" {
+    assert handles("server.probe")
+    assert handles("server.getConfig") && handles("server.updateSettings") && handles("subscribeServerConfig")
+    assert !handles("server.refreshProviders")
+    assert is_immediate("server.probe") && !is_immediate("server.getSettings")
+    assert handles("projects.readFile") && handles("projects.subscribeWorkspaceChanges") && handles("assets.createUrl")
+    assert !handles("projects.list")
+    assert handles("subscribeVcsStatus") && handles("vcs.listRefs") && handles("review.getDiffPreview")
+    assert !handles("vcs.createWorktree") && !handles("git.runStackedAction")
+    assert tags().len == 28
+}
+
+test "server.probe answers an empty object" {
+    const out = answer("3", "server.probe", json.object(), session_with(["orchestration:read"]))
+    assert out == "\{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":\{\"_tag\":\"Success\",\"value\":\{\}\}\}"
+}
+
+test "a session without the scope is refused as Node refuses it" {
+    const out = answer("4", "server.probe", json.object(), session_with(["terminal:operate"]))
+    assert out == "\{\"_tag\":\"Exit\",\"requestId\":\"4\",\"exit\":\{\"_tag\":\"Failure\",\"cause\":[\{\"_tag\":\"Fail\",\"error\":\{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"The authenticated token is missing required scope: orchestration:read.\",\"requiredScope\":\"orchestration:read\"\}\}]\}\}"
+}
+
+test "the config keeps Node's order with the gateway's parts in it" {
+    const node = json.parse("\{\"environment\":1,\"keybindings\":[],\"issues\":[],\"providers\":[],\"settings\":\{\},\"x\":true\}")?
+    var k = json.object()
+    k.set("keybindings", json.parse("[1]")?)
+    k.set("issues", json.parse("[2]")?)
+    const merged = merge_config(node, Local { keybindings: Reply.Value(k), settings: Reply.Value(json.parse("\{\"a\":1\}")?) })
+    match merged {
+        Success(v) => {
+            assert v.to_json() == "\{\"environment\":1,\"keybindings\":[1],\"issues\":[2],\"providers\":[],\"settings\":\{\"a\":1\},\"x\":true\}"
+        }
+        Failure(_) => panic("failed"),
+    }
+}

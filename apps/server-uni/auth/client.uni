@@ -1,0 +1,141 @@
+//! What a session records about the client that asked for it: `AuthClientMetadata`, worked out
+//! as `deriveAuthClientMetadata` in `apps/server/src/auth/utils.ts` works it out.
+
+pub struct ClientMetadata {
+    pub label: String? = None
+    pub ip_address: String? = None
+    pub user_agent: String? = None
+    /// `desktop`, `mobile`, `tablet`, `bot` or `unknown`.
+    pub device_type: String = "unknown"
+    pub os: String? = None
+    pub browser: String? = None
+}
+
+/// `AuthClientMetadataDeviceType`.
+pub const DEVICE_TYPES: [str; 5] = ["desktop", "mobile", "tablet", "bot", "unknown"]
+
+fn non_empty(value: String?): String? {
+    if const v = value {
+        const t = v.trim()
+        if t.len > 0 {
+            return Some(t.copy())
+        }
+    }
+    return None
+}
+
+fn any_of(text: str, needles: [str]): bool {
+    for n in needles {
+        if text.contains(n) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn infer_device_type(user_agent: String?): String {
+    if user_agent == None {
+        return "unknown".copy()
+    }
+    const s = (user_agent ?? "".copy()).to_lower()
+    if any_of(s, ["bot", "crawler", "spider", "slurp", "curl", "wget"]) {
+        return "bot".copy()
+    }
+    if any_of(s, ["ipad", "tablet"]) {
+        return "tablet".copy()
+    }
+    // `/iphone|android.+mobile|mobile/`: the middle case is covered by the last.
+    if any_of(s, ["iphone", "mobile"]) {
+        return "mobile".copy()
+    }
+    return "desktop".copy()
+}
+
+pub fn infer_browser(user_agent: String?): String? {
+    if user_agent == None {
+        return None
+    }
+    const s = (user_agent ?? "".copy()).to_lower()
+    if s.contains("edg/") {
+        return Some("Edge".copy())
+    }
+    if s.contains("opr/") {
+        return Some("Opera".copy())
+    }
+    if s.contains("firefox/") {
+        return Some("Firefox".copy())
+    }
+    if s.contains("electron/") {
+        return Some("Electron".copy())
+    }
+    if s.contains("chrome/") || s.contains("crios/") {
+        return Some("Chrome".copy())
+    }
+    if s.contains("safari/") {
+        return Some("Safari".copy())
+    }
+    return None
+}
+
+pub fn infer_os(user_agent: String?): String? {
+    if user_agent == None {
+        return None
+    }
+    const s = (user_agent ?? "".copy()).to_lower()
+    if any_of(s, ["iphone", "ipad", "ipod"]) {
+        return Some("iOS".copy())
+    }
+    if s.contains("android") {
+        return Some("Android".copy())
+    }
+    if any_of(s, ["mac os x", "macintosh"]) {
+        return Some("macOS".copy())
+    }
+    if s.contains("windows nt") {
+        return Some("Windows".copy())
+    }
+    if s.contains("linux") {
+        return Some("Linux".copy())
+    }
+    return None
+}
+
+/// The metadata for a request: what the client presented (`client_label`,
+/// `client_device_type`, `client_os`) wins over what its user agent suggests. The gateway
+/// listens on 127.0.0.1 alone, so every client's address is that one.
+pub fn derive(user_agent: String?, label: String?, device_type: String?, os: String?): ClientMetadata {
+    const ua = non_empty(user_agent)
+    return ClientMetadata {
+        label: non_empty(label),
+        ip_address: Some("127.0.0.1".copy()),
+        user_agent: ua.copy(),
+        device_type: if const d = device_type { d.copy() } else { infer_device_type(ua.copy()) },
+        os: if const o = non_empty(os) { Some(o) } else { infer_os(ua.copy()) },
+        browser: infer_browser(ua.copy()),
+    }
+}
+
+test "the Vitre app's token request is described as Node describes it" {
+    const m = derive(None, Some("Vitre".copy()), Some("desktop".copy()), None)
+    assert m.label == Some("Vitre".copy())
+    assert m.device_type == "desktop"
+    assert m.ip_address == Some("127.0.0.1".copy())
+    assert m.user_agent == None
+    assert m.os == None
+    assert m.browser == None
+}
+
+test "user agents are read as utils.ts reads them" {
+    const mac = Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605 Version/17 Safari/605".copy())
+    assert infer_os(mac.copy()) == Some("macOS".copy())
+    assert infer_browser(mac.copy()) == Some("Safari".copy())
+    assert infer_device_type(mac.copy()) == "desktop"
+    assert infer_device_type(Some("curl/8.0".copy())) == "bot"
+    assert infer_device_type(Some("Mozilla (iPad; CPU OS 17)".copy())) == "tablet"
+    assert infer_browser(Some("Mozilla Chrome/120 Safari/537 Edg/120".copy())) == Some("Edge".copy())
+    assert infer_device_type(None) == "unknown"
+    const d = derive(Some("  ".copy()), Some("".copy()), None, Some("Plan9".copy()))
+    assert d.user_agent == None
+    assert d.label == None
+    assert d.os == Some("Plan9".copy())
+}

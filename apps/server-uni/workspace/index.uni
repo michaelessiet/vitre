@@ -1,0 +1,445 @@
+//! The workspace search index: `projects.listEntries` and `projects.searchEntries`, as
+//! `apps/server/src/workspace/WorkspaceSearchIndex.ts` answers them with the fff file finder.
+//!
+//! An index holds a workspace's files and the directories that hold them, walked as fff walks
+//! them (`ignore.walk`: `.gitignore` and `.ignore` files, hidden files only inside a git
+//! repository, dependency folders left out outside one), in fff's order, with git's status of
+//! each file; and the supplement of entries git ignores (`WorkspaceIgnoredEntries.ts`). Search
+//! ranks with `fuzzy.find`, which scores as fff does.
+//!
+//! An index is made on first use and kept while it is used, dropped after 15 idle minutes. It
+//! follows the workspace through the shared watcher (`workspace/watches.uni`): any change marks
+//! it stale, and the next request walks the workspace again, as fff's own watcher keeps fff's
+//! index current. A write through the gateway marks it stale at once (`refresh`), so that the
+//! next request sees it, as Node's `WorkspaceEntries.refresh` does.
+import auth.instant
+import file
+import fs
+@experimental import fuzzy
+@experimental import ignore
+import json
+import path
+import process
+import workspace.collate
+import workspace.watches.{Watches, Change}
+
+/// `WORKSPACE_INDEX_IDLE_TTL`.
+const IDLE_MS: i64 = 900000
+
+/// The folders fff leaves out of a workspace that is not a git repository
+/// (`NON_GIT_IGNORED_DIRS`).
+const NON_GIT_EXCLUDES: [str; 8] = ["**/node_modules/", "**/__pycache__/", "**/venv/", "**/.venv/", "**/target/debug/", "**/target/release/", "**/target/rust-analyzer/", "**/target/criterion/"]
+
+/// Folders git ignores whose contents the supplement does not list (`UNEXPANDED_DIRECTORY_NAMES`).
+const UNEXPANDED: [str; 16] = [".git", "node_modules", ".pnpm-store", ".venv", "venv", "__pycache__", ".turbo", ".convex", ".next", ".nuxt", ".cache", ".gradle", ".expo", "DerivedData", "Pods", "target"]
+
+/// fff's `MAX_INDEXABLE_FILE_SIZE`.
+const MAX_INDEXABLE: i64 = 2097152
+
+/// A path in a listing or a result.
+pub struct Entry {
+    pub path: String
+    pub is_dir: bool
+    pub ignored: bool = false
+
+    pub fn to_json(self): json.Value {
+        var v = json.object()
+        v.set("path", json.text(self.path))
+        v.set("kind", json.text(if self.is_dir { "directory" } else { "file" }))
+        if self.ignored {
+            v.set("ignored", json.boolean(true))
+        }
+        return v
+    }
+}
+
+/// One workspace, walked.
+pub struct Snapshot {
+    /// In fff's order: files it would index first, then by directory and name.
+    pub files: List<fuzzy.Item>
+    /// The directories that hold files, without the root, in order of their paths.
+    pub dirs: List<fuzzy.Item>
+    pub supplement: List<Entry>
+}
+
+/// fff's `is_known_binary_extension`.
+fn is_binary_name(name: str): bool {
+    const ext = path.ext(name)
+    if ext.len < 2 {
+        return false
+    }
+    const e = ext[1..ext.len]
+    const known = ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tiff", "tif", "avif", "heic", "heif", "jxl", "jp2", "j2k", "psd", "icns", "cur", "cr2", "nef", "dng", "tga", "rgbe", "hdr", "exr", "dds", "ktx", "ktx2", "pvr", "astc", "ai", "webarchive", "mhtml", "mp4", "avi", "mov", "wmv", "mkv", "mp3", "wav", "flac", "ogg", "m4a", "aac", "webm", "flv", "mpg", "mpeg", "wma", "opus", "pcm", "reapeaks", "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "zst", "lz4", "lzma", "cab", "cpio", "jsonlz4", "deb", "rpm", "apk", "dmg", "msi", "iso", "nupkg", "whl", "egg", "appimage", "flatpak", "crx", "pak", "exe", "dll", "so", "dylib", "o", "a", "lib", "bin", "elf", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "db", "sqlite", "sqlite3", "mdb", "sqlite-wal", "sqlite-shm", "sqlite3-wal", "sqlite3-shm", "db-wal", "db-shm", "ldb", "ttf", "otf", "woff", "woff2", "eot", "class", "pyc", "pyo", "wasm", "dex", "jar", "war", "cmi", "cmt", "cmti", "cmx", "nib", "swiftdeps", "swiftdeps~", "swiftdoc", "swiftmodule", "swiftsourceinfo", "npy", "npz", "h5", "hdf5", "pt", "onnx", "safetensors", "tfrecord", "tflite", "gguf", "ggml", "joblib", "glb", "blend", "blp", "dia", "bcmap", "pb", "parquet", "arrow", "suo"]
+    return known.contains(e)
+}
+
+/// What `git status` says changed, as fff's `is_modified_status` counts it: modified in the
+/// work tree or the index, new, or untracked; paths below `root`.
+@blocking
+fn changed_files(root: str, repo: str): Set<String> {
+    var out = Set<String>.new()
+    const below = path.relative(repo, root) ?? ".".copy()
+    const prefix = if below == "." { String.new() } else { "{below}/" }
+    const o = process.command("git", ["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"]).output_blocking().ok() ?? return out
+    if !o.status.is_success() {
+        return out
+    }
+    const text = o.text()
+    const records = text.split("\u{0}").to_list()
+    var i = 0
+    while i < records.len {
+        const r = records[i]
+        i += 1
+        if r.len < 4 {
+            continue
+        }
+        const x = r[0]
+        const y = r[1]
+        const p = r[3..r.len]
+        if x == 'R' || x == 'C' {
+            // The old path follows.
+            i += 1
+        }
+        const changed = x == 'M' || y == 'M' || x == 'A' || (x == '?' && y == '?')
+        if changed && p.starts_with(prefix) {
+            out.insert(p[prefix.len..p.len].copy())
+        }
+    }
+    return out
+}
+
+/// The entries git ignores (`WorkspaceIgnoredEntries.listIgnoredEntries`): `git ls-files` with
+/// ignored folders collapsed, then those that are not dependency stores listed in full.
+@blocking
+fn ignored_entries(root: str): List<Entry> {
+    var out = List<Entry>.new()
+    const o = process.command("git", ["-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).output_blocking().ok() ?? return out
+    if !o.status.is_success() {
+        return out
+    }
+    var expandable = List<String>.new()
+    for raw in o.text().split("\u{0}") {
+        if raw.len == 0 {
+            continue
+        }
+        if raw.ends_with("/") {
+            const d = raw[0..raw.len - 1]
+            out.push(Entry { path: d.copy(), is_dir: true, ignored: true })
+            if !UNEXPANDED.contains(path.base(d)) {
+                expandable.push(d.copy())
+            }
+        } else {
+            out.push(Entry { path: raw.copy(), is_dir: false, ignored: true })
+        }
+    }
+    for d in expandable {
+        var pending: List<String> = [d.copy()]
+        while const dir = pending.pop() {
+            const names = fs.list_dir(path.join(root, dir)).ok() ?? continue
+            for name in names {
+                const child = "{dir}/{name}"
+                const info = file.link_info(path.join(root, child)).ok() ?? continue
+                if info.kind == file.Kind.Dir {
+                    out.push(Entry { path: child.copy(), is_dir: true, ignored: true })
+                    if !UNEXPANDED.contains(name) {
+                        pending.push(child.copy())
+                    }
+                } else if info.kind == file.Kind.File {
+                    out.push(Entry { path: child.copy(), is_dir: false, ignored: true })
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// A file as the walk found it, with what fff orders by.
+struct Walked {
+    dir: String
+    name: String
+    indexable: bool
+    item: fuzzy.Item
+}
+
+/// Walks a workspace as fff does. `platform` is `process.platform`.
+@blocking
+pub fn scan(root: str, darwin: bool): Result<Snapshot> {
+    const repo = ignore.repository_root(root)
+    var excludes: List<String> = []
+    if repo == None {
+        for x in NON_GIT_EXCLUDES {
+            excludes.push(x.copy())
+        }
+        if darwin {
+            for x in ["**/Library/Application Support/", "**/Library/Caches/", "**/Library/Group Containers/", "**/Library/Containers/"] {
+                excludes.push(x.copy())
+            }
+        }
+    }
+    const entries = ignore.walk(root, ignore.Options { hidden: repo != None, exclude: excludes })?
+    const changed = if const r = repo { changed_files(root, r) } else { Set<String>.new() }
+    var walked = List<Walked>.new()
+    for e in entries {
+        if e.kind != file.Kind.File {
+            continue
+        }
+        if repo == None && is_binary_name(e.rel) {
+            continue
+        }
+        const name = path.base(e.rel)
+        const dir = e.rel[0..e.rel.len - name.len]
+        const indexable = !is_binary_name(name) && e.size > 0 && e.size <= MAX_INDEXABLE
+        walked.push(Walked { dir: dir.copy(), name: name.copy(), indexable: indexable, item: fuzzy.Item { path: e.rel.copy(), modified_ms: e.modified_ms, changed: changed.contains(e.rel) } })
+    }
+    walked.sort_by((a, b) => a.dir < b.dir || (a.dir == b.dir && a.name < b.name))
+    var dirs = List<fuzzy.Item>.new()
+    var last = String.new()
+    for w in walked {
+        if w.dir.len > 0 && w.dir != last {
+            dirs.push(fuzzy.Item { path: w.dir[0..w.dir.len - 1].copy() })
+        }
+        last = w.dir.copy()
+    }
+    walked.sort_by((a, b) => a.indexable && !b.indexable)
+    var files = List<fuzzy.Item>.new()
+    for w in walked {
+        files.push(w.item.copy())
+    }
+    const supplement = if repo != None { ignored_entries(root) } else { List<Entry>.new() }
+    return Snapshot { files: files, dirs: dirs, supplement: supplement }
+}
+
+/// `listEntries`: every file, the directories that hold them and their parents, and the
+/// entries git ignores, by path as `localeCompare` orders them.
+pub fn list(s: Snapshot): json.Value {
+    var seen = Set<String>.new()
+    var entries = List<Entry>.new()
+    for f in s.files {
+        if seen.insert(f.path.copy()) {
+            entries.push(Entry { path: f.path.copy(), is_dir: false })
+        }
+    }
+    for d in s.dirs {
+        if seen.insert(d.path.copy()) {
+            entries.push(Entry { path: d.path.copy(), is_dir: true })
+        }
+    }
+    for e in s.supplement {
+        if seen.insert(e.path.copy()) {
+            entries.push(e.copy())
+        }
+    }
+    // `withDirectoryAncestors`.
+    const n = entries.len
+    for i in 0..n {
+        var p = entries[i].path.copy()
+        while const slash = last_slash(p) {
+            p = p[0..slash].copy()
+            if seen.insert(p.copy()) {
+                entries.push(Entry { path: p.copy(), is_dir: true })
+            }
+        }
+    }
+    entries.sort_by((a, b) => collate.less(a.path, b.path))
+    var out = json.array()
+    for e in entries {
+        out.push(e.to_json())
+    }
+    var v = json.object()
+    v.set("entries", out)
+    v.set("truncated", json.boolean(false))
+    return v
+}
+
+fn last_slash(p: str): i64? {
+    var i = p.len
+    while i > 0 {
+        i -= 1
+        if p[i] == '/' {
+            return i
+        }
+    }
+    return None
+}
+
+/// `matchesSupplementQuery`: the query's characters in order in the path, ignoring case.
+fn matches_subsequence(p: str, query: str): bool {
+    const lower = p.to_lower()
+    var qi = 0
+    var pi = 0
+    while pi < lower.len && qi < query.len {
+        if lower[pi] == query[qi] {
+            qi += 1
+        }
+        pi += 1
+    }
+    return qi == query.len
+}
+
+/// The query as `WorkspaceEntries.search` gives it to the index: trimmed, lower case, with
+/// `@`, `.` and `/` at its start taken away.
+pub fn normalize_query(q: str): String {
+    const t = q.trim().to_lower()
+    var i = 0
+    while i < t.len && (t[i] == '@' || t[i] == '.' || t[i] == '/') {
+        i += 1
+    }
+    return t[i..t.len].copy()
+}
+
+/// `searchEntries` for an already normalized query.
+pub fn search(s: Snapshot, query: str, limit: i64): json.Value {
+    const page = if limit + 1 > 1 { limit + 1 } else { 1 }
+    const found = fuzzy.find(query, s.files, s.dirs, page)
+    var mapped = List<Entry>.new()
+    for h in found.hits {
+        if mapped.len >= limit {
+            break
+        }
+        const p = if h.is_dir { s.dirs[h.index].path.copy() } else { s.files[h.index].path.copy() }
+        if p.len > 0 {
+            mapped.push(Entry { path: p, is_dir: h.is_dir })
+        }
+    }
+    const truncated = found.total > limit
+    var supplement = List<Entry>.new()
+    for e in s.supplement {
+        if matches_subsequence(e.path, query) {
+            supplement.push(e.copy())
+        }
+    }
+    // `rankMergedSearchEntries`: the paths that hold the query as it is first.
+    var ordered = List<Entry>.new()
+    for e in mapped {
+        if e.path.to_lower().contains(query) {
+            ordered.push(e.copy())
+        }
+    }
+    for e in supplement {
+        if e.path.to_lower().contains(query) {
+            ordered.push(e.copy())
+        }
+    }
+    for e in mapped {
+        if !e.path.to_lower().contains(query) {
+            ordered.push(e.copy())
+        }
+    }
+    for e in supplement {
+        if !e.path.to_lower().contains(query) {
+            ordered.push(e.copy())
+        }
+    }
+    var seen = Set<String>.new()
+    var merged = List<Entry>.new()
+    for e in ordered {
+        if seen.insert(e.path.copy()) {
+            merged.push(e.copy())
+        }
+    }
+    var out = json.array()
+    var count = 0
+    for e in merged {
+        if count >= limit {
+            break
+        }
+        out.push(e.to_json())
+        count += 1
+    }
+    var v = json.object()
+    v.set("entries", out)
+    v.set("truncated", json.boolean(truncated || count < merged.len))
+    return v
+}
+
+/// A workspace's index and what keeps it current.
+struct Slot {
+    snapshot: shared Snapshot? = None
+    stale: bool = true
+    used_ms: i64 = 0
+    /// The subscription to the root's watch.
+    watch_id: i64 = 0
+}
+
+/// The indexes, by workspace root. Copies share them.
+pub struct Indexes {
+    slots: Mutex<Map<String, Slot>>
+    watches: Watches
+    darwin: bool
+
+    /// Marks a workspace's index stale, if there is one (`WorkspaceEntries.refresh`).
+    pub fn refresh(self, root: str) {
+        if self.slots.lock().contains(root) {
+            self.slots.lock()[root].stale = true
+        }
+    }
+
+    /// The workspace's index, walked again if it is stale or new.
+    pub async fn snapshot(self, root: str): Result<shared Snapshot> {
+        const now = instant.now_ms()
+        self.evict_idle(now)
+        if !self.slots.lock().contains(root) {
+            self.slots.lock()[root.copy()] = Slot { used_ms: now }
+            const (id, changes) = await self.watches.subscribe(root)
+            self.slots.lock()[root].watch_id = id
+            follow(self.copy(), root.copy(), changes).detach()
+        }
+        self.slots.lock()[root].used_ms = now
+        const fresh = !self.slots.lock()[root].stale
+        if fresh {
+            if const s = self.slots.lock()[root].snapshot.copy() {
+                return s
+            }
+        }
+        // Marked fresh before the walk, so a change during it makes the next request walk again.
+        self.slots.lock()[root].stale = false
+        const r = root.copy()
+        const darwin = self.darwin
+        const walked = await spawn(() => scan(r, darwin))
+        match walked {
+            Ok(s) => {
+                const handle = shared s.copy()
+                if self.slots.lock().contains(root) {
+                    self.slots.lock()[root].snapshot = Some(handle)
+                }
+                return handle
+            }
+            Err(e) => {
+                if self.slots.lock().contains(root) {
+                    self.slots.lock()[root].stale = true
+                }
+                return Err(e.copy())
+            }
+        }
+    }
+
+    fn evict_idle(self, now: i64) {
+        const all = self.slots.lock().copy()
+        for root, slot in all {
+            if now - slot.used_ms > IDLE_MS {
+                _ = self.slots.lock().remove(root)
+                self.watches.unsubscribe(root, slot.watch_id)
+            }
+        }
+    }
+}
+
+/// Marks the index stale whenever its workspace changes.
+async fn follow(ix: Indexes, root: String, changes: Channel<Change>) {
+    while const c = await changes.receive() {
+        ix.refresh(root)
+    }
+}
+
+pub fn new(watches: Watches, darwin: bool): Indexes {
+    return Indexes { slots: Mutex.new(Map<String, Slot>.new()), watches: watches.copy(), darwin: darwin }
+}
+
+test "queries are normalized as WorkspaceEntries.search does" {
+    assert normalize_query("  @./Src/Main ") == "src/main"
+    assert matches_subsequence("dist/Bundle.js", "dbj") && !matches_subsequence("a", "ab")
+}
+
+test "binary names fff leaves out of a folder that is not a repository" {
+    assert is_binary_name("a/logo.png") && !is_binary_name("x.dat") && is_binary_name("x.sqlite-wal") && !is_binary_name("main.rs") && !is_binary_name(".png")
+}

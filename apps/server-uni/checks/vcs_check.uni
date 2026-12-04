@@ -1,0 +1,200 @@
+// The VCS methods against real repositories made with git: status, refs, file statuses and
+// baselines, a pull from a bare remote, and the review preview, whose diffs are read back with
+// std's `diff`. Run by scripts/test.sh: `uni run checks/vcs_check.uni` exits with 0 when it
+// holds. The repositories are made under $TMPDIR (else /tmp) and left there.
+@experimental import diff
+import fs
+import json
+import os
+import path
+import process
+import time
+import vcs.git
+import vcs.git.{Git}
+import vcs.refs
+import vcs.review
+import vcs.status
+
+fn check(ok: bool, what: str): Result<void> {
+    if !ok {
+        return error("failed: {what}")
+    }
+}
+
+/// Runs git, which must succeed.
+async fn sh(cwd: str, args: List<String>): Result<String> {
+    var cmd = process.command("git", args).cwd(cwd).env("GIT_AUTHOR_NAME", "Check").env("GIT_AUTHOR_EMAIL", "check@example.com").env("GIT_COMMITTER_NAME", "Check").env("GIT_COMMITTER_EMAIL", "check@example.com").env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", cwd)
+    const out = await cmd.output()?
+    if !out.status.is_success() {
+        return error("git {args.join(" ")} in {cwd}: {out.error_text()}")
+    }
+    return out.text()
+}
+
+async fn mkdir(own p: String): Result<void> {
+    return await spawn(() => fs.create_dir(p))
+}
+
+async fn write(own p: String, own text: String): Result<void> {
+    return await spawn(() => fs.write_text(p, text))
+}
+
+async fn write_bytes(own p: String, own data: List<u8>): Result<void> {
+    return await spawn(() => fs.write_bytes(p, data))
+}
+
+async fn exists(own p: String): bool {
+    return await spawn(() => fs.exists(p))
+}
+
+fn files_of(local: json.Value): List<String> {
+    var out: List<String> = []
+    const files = local.get("workingTree").get("files")
+    for i in 0..files.len() {
+        out.push(files.at(i).get("path").as_text() ?? "".copy())
+    }
+    return out
+}
+
+async fn main(): Result<void> {
+    const base = path.join(os.env("TMPDIR") ?? "/tmp".copy(), "vitre-vcs-check-{time.now_ms()}")
+    await mkdir(base.copy())?
+    const g = Git { state_dir: path.join(base, "state") }
+    const s = status.new(g)
+
+    // A folder outside any repository.
+    const plain = path.join(base, "plain")
+    await mkdir(plain.copy())?
+    check(!(await status.is_repository(g, plain) ?? true), "a plain folder is not a repository")?
+    check((await status.local_status(s, plain) ?? json.Value.Null).to_json() == status.non_repository_local().to_json(), "a plain folder has the non-repository status")?
+    check((await status.is_repository(g, path.join(base, "missing")) ?? true) == false, "a missing folder is not a repository")?
+
+    // A repository with no commits.
+    const fresh = path.join(base, "fresh")
+    await mkdir(fresh.copy())?
+    _ = await sh(fresh, ["init", "-q", "-b", "main"])?
+    const fresh_local = await status.local_status(s, fresh) ?? return error("no status for a fresh repository")
+    check(fresh_local.get("refName").as_text() == Some("main".copy()), "an unborn branch is named")?
+    match await status.read_remote_details(g, fresh) {
+        Ok(_) => return error("the remote part of a repository without commits should fail, as Node's does"),
+        Err(e) => check(e.get("detail").as_text() == Some("Git branch lookup failed.".copy()), "a repository without commits fails its branch lookup")?,
+    }
+
+    // A bare remote, and a clone with a commit pushed to it.
+    const remote = path.join(base, "remote.git")
+    _ = await sh(base, ["init", "-q", "--bare", "-b", "main", remote.copy()])?
+    const work = path.join(base, "work")
+    _ = await sh(base, ["clone", "-q", remote.copy(), work.copy()])?
+    await write(path.join(work, "a.txt"), "one\ntwo\nthree\n")?
+    await write(path.join(work, "old.txt"), "a file that moves\nwith some lines\nto be found again\n")?
+    _ = await sh(work, ["add", "-A"])?
+    _ = await sh(work, ["commit", "-q", "-m", "first"])?
+    _ = await sh(work, ["push", "-q", "-u", "origin", "main"])?
+    const clean = await status.local_status(s, work) ?? return error("no status for a clean repository")
+    check(clean.get("isRepo").as_bool() == Some(true) && clean.get("hasWorkingTreeChanges").as_bool() == Some(false), "a clean repository")?
+    check(clean.get("hasPrimaryRemote").as_bool() == Some(true) && clean.get("isDefaultRef").as_bool() == Some(true), "origin and main")?
+    check(!clean.has("sourceControlProvider"), "a remote on disk has no provider")?
+    const rem = await status.remote_status(s, work, true, None) ?? return error("no remote status")
+    check(rem.to_json() == "\{\"hasUpstream\":true,\"aheadCount\":0,\"behindCount\":0,\"aheadOfDefaultCount\":0,\"pr\":null\}", "in step with the upstream")?
+
+    // Changes: an edit, a new file, a binary file, and a staged rename.
+    await write(path.join(work, "a.txt"), "one\n2\nthree\nfour\n")?
+    await write(path.join(work, "new file.txt"), "new\n")?
+    await write_bytes(path.join(work, "bin.dat"), [0, 1, 2, 0, 255])?
+    _ = await sh(work, ["mv", "old.txt", "moved.txt"])?
+    s.invalidate(work)
+    const dirty = await status.local_status(s, work) ?? return error("no status for changes")
+    check(dirty.get("hasWorkingTreeChanges").as_bool() == Some(true), "changes are seen")?
+    const names = files_of(dirty)
+    check(names.contains("a.txt".copy()) && names.contains("moved.txt".copy()) && names.contains("new file.txt".copy()) && names.contains("bin.dat".copy()), "each changed file is listed: {names}")?
+    const a = dirty.get("workingTree").get("files").at(0)
+    check(a.get("path").as_text() == Some("a.txt".copy()) && a.get("insertions").as_int() == Some(2) && a.get("deletions").as_int() == Some(1), "an edit's counts")?
+
+    const statuses = await refs.file_statuses(g, work) ?? return error("no file statuses")
+    check(statuses.get("repository").as_text() == Some("ok".copy()), "file statuses of a repository")?
+    const entries = statuses.get("entries").to_json()
+    check(entries.contains("\{\"path\":\"a.txt\",\"status\":\"modified\",\"staged\":false\}"), "an edit is modified: {entries}")?
+    check(entries.contains("\{\"path\":\"moved.txt\",\"status\":\"renamed\",\"staged\":true\}"), "a staged rename: {entries}")?
+    check(entries.contains("\{\"path\":\"new file.txt\",\"status\":\"untracked\",\"staged\":false\}"), "a new file: {entries}")?
+
+    const baseline = await refs.file_baseline(g, work, "a.txt") ?? return error("no baseline")
+    check(baseline.get("head").get("contents").as_text() == Some("one\ntwo\nthree\n".copy()) && baseline.get("head").get("status").as_text() == Some("ok".copy()), "the baseline is HEAD's")?
+    const moved = await refs.file_baseline(g, work, "moved.txt") ?? return error("no baseline for a rename")
+    check(moved.get("renamedFrom").as_text() == Some("old.txt".copy()), "a staged rename's baseline is the old file's")?
+    check((await refs.file_baseline(g, work, "../x")).is_error(), "a path out of the workspace is refused")?
+
+    // Review: the working tree's diff reads back as a patch of the files that changed.
+    const preview = await review.preview(g, review.Roots { workspace: base.copy(), worktrees: path.join(base, "worktrees") }, review.Input { cwd: work.copy() }) ?? return error("no preview")
+    const tree = preview.get("sources").at(0)
+    check(tree.get("title").as_text() == Some("Dirty worktree".copy()) && tree.get("diffHash").as_text()!.len == 64, "the working tree's source")?
+    const p = diff.patch(tree.get("diff").as_text() ?? "".copy())
+    var changed: List<String> = []
+    for f in p.files {
+        changed.push(f.path())
+    }
+    check(changed.contains("a.txt".copy()) && changed.contains("moved.txt".copy()) && changed.contains("new file.txt".copy()), "the preview's files: {changed}")?
+    // Node joins the untracked files' diffs with a blank line, which a patch does not keep.
+    const joined = tree.get("diff").as_text()!.replace("\n\ndiff --git", "\ndiff --git")
+    check(p.to_text().trim() == joined.trim(), "the preview's diff writes back")?
+    const outside = await review.preview(g, review.Roots { workspace: path.join(base, "plain"), worktrees: path.join(base, "worktrees") }, review.Input { cwd: work.copy() })
+    check(outside.is_error(), "a folder outside the workspace is refused")?
+
+    // Refs: a branch made, listed, switched to and back.
+    _ = await refs.create_ref(g, work, "feature/x", false) ?? return error("cannot create a branch")
+    const listed = await refs.list_refs(g, refs.ListInput { cwd: work.copy() }) ?? return error("no refs")
+    const first = listed.get("refs").at(0)
+    check(first.get("name").as_text() == Some("main".copy()) && first.get("current").as_bool() == Some(true), "the current branch first")?
+    check(listed.get("refs").to_json().contains("\"feature/x\""), "the new branch is listed")?
+    check(!listed.get("refs").to_json().contains("\"origin/main\""), "origin/main is hidden by main")?
+    _ = await sh(work, ["commit", "-q", "-am", "second"])?
+    const switched = await refs.switch_ref(g, work, "feature/x") ?? return error("cannot switch")
+    check(switched.get("refName").as_text() == Some("feature/x".copy()), "switched to the branch")?
+    _ = await refs.switch_ref(g, work, "main") ?? return error("cannot switch back")
+
+    // A pull: another clone pushes, this one pulls, then has nothing to pull.
+    const other = path.join(base, "other")
+    _ = await sh(base, ["clone", "-q", remote.copy(), other.copy()])?
+    await write(path.join(other, "c.txt"), "from the other clone\n")?
+    _ = await sh(other, ["add", "-A"])?
+    _ = await sh(other, ["commit", "-q", "-m", "other"])?
+    _ = await sh(other, ["push", "-q", "origin", "main"])?
+    _ = await sh(work, ["reset", "-q", "--hard", "origin/main"])?
+    _ = await sh(work, ["clean", "-qfd"])?
+    const pulled = await refs.pull(s, work) ?? return error("the pull failed")
+    check(pulled.to_json() == "\{\"status\":\"pulled\",\"refName\":\"main\",\"upstreamRef\":\"origin/main\"\}", "a pull: {pulled.to_json()}")?
+    const again = await refs.pull(s, work) ?? return error("the second pull failed")
+    check(again.get("status").as_text() == Some("skipped_up_to_date".copy()), "nothing more to pull")?
+    _ = await sh(work, ["checkout", "-q", "--detach"])?
+    match await refs.pull(s, work) {
+        Ok(_) => return error("a detached HEAD cannot pull"),
+        Err(e) => check(e.get("detail").as_text() == Some("Cannot pull from detached HEAD.".copy()), "a detached HEAD cannot pull")?,
+    }
+
+    // A worktree, listed with its branch, then removed.
+    _ = await sh(work, ["checkout", "-q", "main"])?
+    const wt = path.join(base, "wt")
+    _ = await sh(work, ["worktree", "add", "-q", "-b", "wt-branch", wt.copy()])?
+    const with_wt = await refs.list_refs(g, refs.ListInput { cwd: work.copy(), query: Some("wt".copy()) }) ?? return error("no refs with a worktree")
+    check(with_wt.get("refs").at(0).get("worktreePath").as_text() == Some(wt.copy()) && with_wt.get("totalCount").as_int() == Some(1), "a worktree's branch carries its path")?
+    _ = await refs.remove_worktree(g, work, wt, false) ?? return error("cannot remove the worktree")
+    check(!(await exists(wt)), "the worktree is gone")?
+
+    // Starting a repository.
+    const started = path.join(base, "started")
+    await mkdir(started.copy())?
+    _ = await refs.init(g, started) ?? return error("cannot init")
+    check(await status.is_repository(g, started) ?? false, "init makes a repository")?
+
+    // Errors carry Node's fields.
+    match await git.run(g, "Check.missing", work, ["rev-parse", "--verify", "nope"]) {
+        Ok(_) => return error("a bad revision should fail"),
+        Err(e) => check(e.get("exitCode").as_int() == Some(128) && e.get("argumentCount").as_int() == Some(3) && e.get("detail").as_text() == Some("Git command exited with a non-zero status.".copy()), "a failed command's error: {e.to_json()}")?,
+    }
+    match await git.run(g, "Check.cap", work, ["log", "-p"], git.Options { max_output: 10 }) {
+        Ok(_) => return error("output past the cap should fail"),
+        Err(e) => check(e.get("detail").as_text() == Some("Git output exceeded 10 bytes and was truncated.".copy()) && e.has("outputLength"), "output past the cap")?,
+    }
+    const cut = await git.run(g, "Check.marker", work, ["log", "-p"], git.Options { max_output: 10, marker: true }) ?? return error("a cut run failed")
+    check(cut.stdout.len == 10 && cut.stdout_truncated, "output kept to the cap")?
+    print("vcs: ok")
+}

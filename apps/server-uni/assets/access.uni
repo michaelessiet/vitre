@@ -1,0 +1,766 @@
+//! Signed asset URLs: `assets.createUrl` and the `GET /api/assets/<token>/<name>` route that
+//! serves them, as `apps/server/src/assets/AssetAccess.ts` and `http.ts` do. A token is
+//! `base64url(claims JSON) "." base64url(HMAC-SHA256)` with the `asset-access-signing-key`
+//! secret both servers share, so a URL either server signs is served by the other.
+//!
+//! The claims name a workspace file (an image exactly; a page with the files beside it, so
+//! its styles, scripts and fonts load), a chat attachment, or a project's favicon, and expire
+//! after an hour.
+//!
+//! A workspace file is named by its thread, whose workspace is its worktree or its project's
+//! root: the gateway reads both from the projection tables of `state.sqlite`, which the Node
+//! server writes (docs/uni-sidecar.md, slice 3).
+import auth.instant
+import auth.tokens
+import boot.secrets.{SecretStore}
+import config.issues
+import crypto
+import date
+import encoding
+import file
+import fs
+import http
+import json
+import path
+import sqlite
+import url
+import workspace.files.{Reply}
+import workspace.node
+import workspace.paths
+import workspace.paths.{Root}
+
+pub const ROUTE_PREFIX: str = "/api/assets"
+const SECRET_NAME: str = "asset-access-signing-key"
+const TOKEN_TTL_MS: i64 = 3600000
+const FAVICON_FALLBACK: str = "project-favicon-missing"
+
+const BROWSER_PREVIEW: [str; 3] = [".htm", ".html", ".pdf"]
+const IMAGE_PREVIEW: [str; 8] = [".avif", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp"]
+const PAGE_ASSETS: [str; 9] = [".css", ".js", ".mjs", ".otf", ".ttf", ".woff", ".woff2", ".htm", ".html"]
+
+/// What the assets need: the secrets, the database Node writes threads to, and attachments.
+pub struct Assets {
+    pub secrets: SecretStore
+    pub db_path: String
+    pub attachments_dir: String
+}
+
+/// The path without its query or fragment, lower case, ends with one of `exts`.
+fn has_extension(p: str, exts: [str]): bool {
+    var cut = p.len
+    if const q = p.find("?") {
+        cut = q
+    }
+    if const h = p[0..cut].find("#") {
+        cut = h
+    }
+    const lower = p[0..cut].to_lower()
+    for e in exts {
+        if lower.ends_with(e) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_image_preview(p: str): bool {
+    return has_extension(p, IMAGE_PREVIEW)
+}
+
+fn is_preview_entry(p: str): bool {
+    return has_extension(p, BROWSER_PREVIEW) || has_extension(p, IMAGE_PREVIEW)
+}
+
+/// `PREVIEW_ASSET_EXTENSIONS`: what a page may load from beside it.
+fn is_page_asset(ext: str): bool {
+    return BROWSER_PREVIEW.contains(ext) || IMAGE_PREVIEW.contains(ext) || PAGE_ASSETS.contains(ext)
+}
+
+/// `encodeURIComponent`.
+pub fn encode_component(s: str): String {
+    var out = String.new()
+    const keep = "-_.!~*'()"
+    for b in s.bytes() {
+        const c = b as i64
+        const plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || keep.bytes().any((k) => k == b)
+        if plain {
+            out.push_char(b as char)
+        } else {
+            out.push("%{encoding.hex([b]).to_upper()}")
+        }
+    }
+    return out
+}
+
+/// The resource as the contract encodes it, which the errors carry back.
+pub fn resource_json(r: json.Value): json.Value {
+    return r.copy()
+}
+
+fn asset_error(tag: str, resource: json.Value, cause: json.Value?): Reply {
+    var e = json.object()
+    e.set("_tag", json.text(tag))
+    e.set("resource", resource.copy())
+    if const c = cause {
+        e.set("cause", c.copy())
+    }
+    return Reply.Failure(e)
+}
+
+/// Decodes `{ resource }` (`AssetCreateUrlInput`): the resource with its fields trimmed, in
+/// the schema's order.
+pub fn decode_input(v: json.Value): Result<json.Value> {
+    match v {
+        Object(_) => {}
+        _ => return error(issues.at("Expected object, got {issues.show(v)}", "")),
+    }
+    const kp = issues.key("", "resource")
+    if !v.has("resource") {
+        return error(issues.at("Missing key", kp))
+    }
+    const r = v.get("resource")
+    match r {
+        Object(_) => {}
+        _ => return error(issues.at("Expected object, got {issues.show(r)}", kp)),
+    }
+    const tag = r.get("_tag").as_text() ?? "".copy()
+    var out = json.object()
+    out.set("_tag", json.text(tag))
+    if tag == "workspace-file" {
+        out.set("threadId", json.text(field(r, "threadId", kp, 0)?))
+        out.set("path", json.text(field(r, "path", kp, 1024)?))
+    } else if tag == "attachment" {
+        out.set("attachmentId", json.text(field(r, "attachmentId", kp, 256)?))
+    } else if tag == "project-favicon" {
+        out.set("cwd", json.text(field(r, "cwd", kp, 1024)?))
+    } else {
+        return error(issues.at("Expected \{ readonly \"_tag\": \"workspace-file\", ... \} | \{ readonly \"_tag\": \"attachment\", ... \} | \{ readonly \"_tag\": \"project-favicon\", ... \}, got {issues.show(r)}", kp))
+    }
+    return out
+}
+
+fn field(r: json.Value, name: str, path: str, max: i64): Result<String> {
+    const kp = issues.key(path, name)
+    if !r.has(name) {
+        return error(issues.at("Missing key", kp))
+    }
+    const x = r.get(name)
+    const t = x.as_text() ?? return error(issues.at("Expected string, got {issues.show(x)}", kp))
+    const trimmed = t.trim().copy()
+    if trimmed.len < 1 {
+        return error(issues.at("Expected a value with a length of at least 1, got {issues.show(json.text(trimmed))}", kp))
+    }
+    if max > 0 && trimmed.len > max {
+        return error(issues.at("Expected a value with a length of at most {max}, got {issues.show(json.text(trimmed))}", kp))
+    }
+    return trimmed
+}
+
+/// `resolveCanonicalWorkspaceFile`: the real path of a file inside a workspace, or `None`
+/// when it is missing, outside, or not a file; an error for anything else.
+@blocking
+fn canonical_file(root: str, rel: str): Result<String?, json.Value> {
+    const inside = paths.within(root, rel) ?? return Ok(None)
+    const real_root = match file.real_path(root) {
+        Ok(r) => r,
+        Err(e) => {
+            if file.is_not_found(e) {
+                return Ok(None)
+            }
+            return Err(node.platform(e, "realPath", root, "realpath"))
+        }
+    }
+    const real_file = match file.real_path(inside.absolute) {
+        Ok(r) => r,
+        Err(e) => {
+            if file.is_not_found(e) {
+                return Ok(None)
+            }
+            return Err(node.platform(e, "realPath", inside.absolute, "realpath"))
+        }
+    }
+    const r = node.relative(real_root, real_file)
+    if r.len == 0 || r.starts_with("..") || r.starts_with("/") {
+        return Ok(None)
+    }
+    return match file.info(real_file) {
+        Ok(info) => if info.kind == file.Kind.File { Ok(Some(real_file.copy())) } else { Ok(None) }
+        Err(e) => if file.is_not_found(e) { Ok(None) } else { Err(node.platform(e, "stat", real_file, "stat")) }
+    }
+}
+
+/// `resolveAttachmentPathById`.
+@blocking
+fn attachment_path(dir: str, id: str): String? {
+    const normalized = path.normalize(id)
+    var n = normalized.copy()
+    while n.starts_with("/") {
+        n = n[1..n.len].copy()
+    }
+    if n.len == 0 || n == "." || n.starts_with("..") || n.contains("/") || n.contains(".") || id.contains_char('\0') {
+        return None
+    }
+    const root = node.resolve(dir)
+    for ext in [".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff", ".webp", ".bin"] {
+        const p = path.join(root, "{n}{ext}")
+        if fs.exists(p) {
+            return p
+        }
+    }
+    const names = fs.list_dir(root).ok() ?? return None
+    const prefix = "{n}."
+    for name in names {
+        if !name.starts_with(prefix) {
+            continue
+        }
+        const ext = name[n.len..name.len]
+        if ext.len < 2 || ext.len > 11 || !ext[1..ext.len].bytes().all((b) => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            continue
+        }
+        const p = path.join(root, name)
+        if fs.exists(p) {
+            return p
+        }
+    }
+    return None
+}
+
+/// The secret that signs asset tokens, made the first time.
+@blocking
+fn signing_key(store: SecretStore): Result<List<u8>> {
+    return store.get_or_create_random(SECRET_NAME, 32)
+}
+
+/// `{ relativeUrl, expiresAt }` for signed claims.
+fn signed_url(own claims: json.Value, key: [u8], file_name: str, expires_at: i64): json.Value {
+    const payload = encoding.base64url(claims.to_json().bytes().to_list())
+    const token = "{payload}.{tokens.signature(payload, key)}"
+    var v = json.object()
+    v.set("relativeUrl", json.text("{ROUTE_PREFIX}/{token}/{encode_component(file_name)}"))
+    v.set("expiresAt", json.int(expires_at))
+    return v
+}
+
+/// The workspace of a thread: its worktree, or its project's root, from the projection
+/// tables; `Ok(None)` when either is not there.
+async fn thread_workspace(db_path: str, thread_id: str): Result<String?> {
+    const db = await sqlite.open(db_path)?
+    const set = await db.exec("PRAGMA busy_timeout = 5000")?
+    const p1: List<sqlite.Value> = [sqlite.text(thread_id)]
+    const threads = await db.query("SELECT project_id, worktree_path FROM projection_threads WHERE thread_id = ? AND deleted_at IS NULL LIMIT 1", p1)?
+    if threads.len == 0 {
+        await db.close()
+        return Ok(None)
+    }
+    if !threads[0].is_null("worktree_path") {
+        const w = threads[0].text("worktree_path")
+        await db.close()
+        return Some(w)
+    }
+    const p2: List<sqlite.Value> = [sqlite.text(threads[0].text("project_id"))]
+    const projects = await db.query("SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL LIMIT 1", p2)?
+    await db.close()
+    if projects.len == 0 {
+        return Ok(None)
+    }
+    return Some(projects[0].text("workspace_root"))
+}
+
+/// `assets.createUrl` for a decoded resource.
+pub async fn create_url(a: Assets, resource: json.Value): Reply {
+    const tag = resource.get("_tag").as_text() ?? "".copy()
+    if tag == "workspace-file" {
+        const thread_id = resource.get("threadId").as_text() ?? "".copy()
+        const root = match await thread_workspace(a.db_path, thread_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return asset_error("AssetWorkspaceContextNotFoundError", resource, None),
+            Err(e) => return asset_error("AssetWorkspaceContextResolutionError", resource, Some(node.cause("Error", e.message, None))),
+        }
+        const ac = a.copy()
+        const r = resource.copy()
+        return await spawn(() => issue_workspace_file(ac, r, root))
+    }
+    const ac = a.copy()
+    const r = resource.copy()
+    if tag == "attachment" {
+        return await spawn(() => issue_attachment(ac, r))
+    }
+    return await spawn(() => issue_favicon(ac, r))
+}
+
+@blocking
+fn issue_workspace_file(a: Assets, resource: json.Value, raw_root: str): Reply {
+    const expires = instant.now_ms() + TOKEN_TTL_MS
+    const root = match paths.normalize_root(raw_root) {
+        Found(p) => p,
+        r => return asset_error("AssetWorkspaceRootNormalizationError", resource, paths.root_error(raw_root, r)),
+    }
+    const requested = resource.get("path").as_text() ?? "".copy()
+    const rel = if requested.starts_with("/") { node.relative(root, requested) } else { requested.copy() }
+    const inside = paths.within(root, rel) ?? return asset_error("AssetWorkspacePathValidationError", resource, Some(paths.outside_cause(rel)))
+    if !is_preview_entry(inside.relative) {
+        return asset_error("AssetPreviewTypeValidationError", resource, None)
+    }
+    match canonical_file(root, inside.relative) {
+        Ok(Some(_)) => {}
+        Ok(None) => return asset_error("AssetWorkspaceAssetNotFoundError", resource, None),
+        Err(c) => return asset_error("AssetWorkspaceAssetInspectionError", resource, Some(c)),
+    }
+    const real_root = match file.real_path(root) {
+        Ok(r) => r,
+        Err(e) => return asset_error("AssetWorkspaceResolutionError", resource, Some(node.platform(e, "realPath", root, "realpath"))),
+    }
+    const key = match signing_key(a.secrets) {
+        Ok(k) => k,
+        Err(e) => return asset_error("AssetSigningKeyLoadError", resource, Some(node.cause("Error", e.message, None))),
+    }
+    var claims = json.object()
+    claims.set("version", json.int(1))
+    if is_image_preview(inside.relative) {
+        claims.set("kind", json.text("workspace-file-exact"))
+        claims.set("workspaceRoot", json.text(real_root))
+        claims.set("relativePath", json.text(inside.relative))
+    } else {
+        claims.set("kind", json.text("workspace-file"))
+        claims.set("workspaceRoot", json.text(real_root))
+        claims.set("baseRelativePath", json.text(path.dir(inside.relative)))
+    }
+    claims.set("expiresAt", json.int(expires))
+    return Reply.Value(signed_url(claims, key, path.base(inside.relative), expires))
+}
+
+@blocking
+fn issue_attachment(a: Assets, resource: json.Value): Reply {
+    const expires = instant.now_ms() + TOKEN_TTL_MS
+    const id = resource.get("attachmentId").as_text() ?? "".copy()
+    const p = attachment_path(a.attachments_dir, id) ?? return asset_error("AssetAttachmentNotFoundError", resource, None)
+    const key = match signing_key(a.secrets) {
+        Ok(k) => k,
+        Err(e) => return asset_error("AssetSigningKeyLoadError", resource, Some(node.cause("Error", e.message, None))),
+    }
+    var claims = json.object()
+    claims.set("version", json.int(1))
+    claims.set("kind", json.text("attachment"))
+    claims.set("attachmentId", json.text(id))
+    claims.set("expiresAt", json.int(expires))
+    return Reply.Value(signed_url(claims, key, path.base(p), expires))
+}
+
+@blocking
+fn issue_favicon(a: Assets, resource: json.Value): Reply {
+    const expires = instant.now_ms() + TOKEN_TTL_MS
+    const cwd = resource.get("cwd").as_text() ?? "".copy()
+    const root = match paths.normalize_root(cwd) {
+        Found(p) => p,
+        r => return asset_error("AssetWorkspaceRootNormalizationError", resource, paths.root_error(cwd, r)),
+    }
+    const favicon = match favicon_path(root) {
+        Ok(f) => f,
+        Err(c) => return asset_error("AssetProjectFaviconResolutionError", resource, Some(c)),
+    }
+    var rel: String? = None
+    if const f = favicon {
+        const r = node.relative(root, f)
+        match canonical_file(root, r) {
+            Ok(Some(_)) => {}
+            Ok(None) => return asset_error("AssetProjectFaviconNotFoundError", resource, None),
+            Err(c) => return asset_error("AssetProjectFaviconInspectionError", resource, Some(c)),
+        }
+        rel = Some(r)
+    }
+    const real_root = match file.real_path(root) {
+        Ok(r) => r,
+        Err(e) => return asset_error("AssetWorkspaceResolutionError", resource, Some(node.platform(e, "realPath", root, "realpath"))),
+    }
+    const key = match signing_key(a.secrets) {
+        Ok(k) => k,
+        Err(e) => return asset_error("AssetSigningKeyLoadError", resource, Some(node.cause("Error", e.message, None))),
+    }
+    var claims = json.object()
+    claims.set("version", json.int(1))
+    claims.set("kind", json.text("project-favicon"))
+    claims.set("workspaceRoot", json.text(real_root))
+    if const r = rel {
+        claims.set("relativePath", json.text(r))
+    } else {
+        claims.set("relativePath", json.Value.Null)
+    }
+    claims.set("expiresAt", json.int(expires))
+    const name = if const r = rel { path.base(r).copy() } else { FAVICON_FALLBACK.copy() }
+    return Reply.Value(signed_url(claims, key, name, expires))
+}
+
+// ---- The project favicon (`ProjectFaviconResolver`)
+
+const FAVICON_CANDIDATES: [str; 21] = ["favicon.svg", "favicon.ico", "favicon.png", "public/favicon.svg", "public/favicon.ico", "public/favicon.png", "app/favicon.ico", "app/favicon.png", "app/icon.svg", "app/icon.png", "app/icon.ico", "src/favicon.ico", "src/favicon.svg", "src/app/favicon.ico", "src/app/icon.svg", "src/app/icon.png", "assets/icon.svg", "assets/icon.png", "assets/logo.svg", "assets/logo.png", ".idea/icon.svg"]
+const ICON_SOURCES: [str; 7] = ["index.html", "public/index.html", "app/routes/__root.tsx", "src/routes/__root.tsx", "app/root.tsx", "src/root.tsx", "src/index.html"]
+
+/// The first candidate that is a file, as an absolute path.
+@blocking
+fn first_file(root: str, candidates: [String]): Result<String?, json.Value> {
+    for c in candidates {
+        const inside = paths.within(root, c) ?? continue
+        match file.info(inside.absolute) {
+            Ok(info) => {
+                if info.kind == file.Kind.File {
+                    return Some(inside.absolute.copy())
+                }
+            }
+            Err(e) => {
+                if !file.is_not_found(e) {
+                    return Err(node.cause("ProjectFaviconResolutionError", "Failed to resolve project favicon during stat-candidate for workspace {root}.", Some(node.platform(e, "stat", inside.absolute, "stat"))))
+                }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+/// `t3.json`'s `iconPath`, when the file is there and valid as `T3ProjectFile` decodes it.
+@blocking
+fn icon_path_setting(root: str): String? {
+    const text = fs.read_text(path.join(root, "t3.json")).ok() ?? return None
+    const v = issues.parse_lenient(text).ok() ?? return None
+    match v {
+        Object(_) => {}
+        _ => return None,
+    }
+    if v.has("$schema") && v.get("$schema").as_text() == None {
+        return None
+    }
+    var icon: String? = None
+    if v.has("iconPath") {
+        const t = v.get("iconPath").as_text() ?? return None
+        if t.len == 0 || t.len > 512 || t.trim().len == 0 {
+            return None
+        }
+        icon = Some(t.trim().copy())
+    }
+    if v.has("scripts") {
+        const scripts = v.get("scripts")
+        match scripts {
+            Array(items) => {
+                if items.len > 50 {
+                    return None
+                }
+                for s in items {
+                    if !valid_script(s) {
+                        return None
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    return icon
+}
+
+fn non_empty_trimmed(v: json.Value): bool {
+    const t = v.as_text() ?? return false
+    return t.len > 0 && t.trim().len > 0
+}
+
+fn valid_script(s: json.Value): bool {
+    match s {
+        Object(_) => {}
+        _ => return false,
+    }
+    if !non_empty_trimmed(s.get("name")) || !non_empty_trimmed(s.get("command")) {
+        return false
+    }
+    if s.has("icon") {
+        const i = s.get("icon").as_text() ?? return false
+        if !["play", "test", "lint", "configure", "build", "debug"].contains(i) {
+            return false
+        }
+    }
+    for key in ["runOnWorktreeCreate", "autoOpenPreview"] {
+        if s.has(key) && s.get(key).as_bool() == None {
+            return false
+        }
+    }
+    if s.has("previewUrl") && !non_empty_trimmed(s.get("previewUrl")) {
+        return false
+    }
+    return true
+}
+
+fn is_word(b: u8): bool {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// The value of the last `name<sep>"value"` in `text` at a word boundary, as the greedy
+/// lookaheads of `LINK_ICON_HTML_RE` and `LINK_ICON_OBJ_RE` capture it: `sep` is `=` or, with
+/// `spaces`, `:` with spaces around it.
+fn attribute(text: str, name: str, spaces: bool, values: [str]): String? {
+    const lower = text.to_lower()
+    var found: String? = None
+    var i = 0
+    while const at = lower[i..lower.len].find(name) {
+        const start = i + at
+        i = start + 1
+        if start > 0 && is_word(lower[start - 1]) {
+            continue
+        }
+        var j = start + name.len
+        if spaces {
+            while j < lower.len && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
+                j += 1
+            }
+            if j >= lower.len || lower[j] != ':' {
+                continue
+            }
+            j += 1
+            while j < lower.len && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
+                j += 1
+            }
+        } else {
+            if j >= lower.len || lower[j] != '=' {
+                continue
+            }
+            j += 1
+        }
+        if j >= lower.len || (lower[j] != '"' && lower[j] != '\'') {
+            continue
+        }
+        j += 1
+        if values.len > 0 {
+            for v in values {
+                if lower[j..lower.len].starts_with(v) && j + v.len < lower.len && (lower[j + v.len] == '"' || lower[j + v.len] == '\'') {
+                    found = Some(v.copy())
+                }
+            }
+        } else {
+            var k = j
+            while k < text.len && text[k] != '"' && text[k] != '\'' && text[k] != '?' {
+                k += 1
+            }
+            if k > j {
+                found = Some(text[j..k].copy())
+            }
+        }
+    }
+    return found
+}
+
+/// `extractIconHref`: the `href` of a `<link rel="icon">` tag, else of an object with
+/// `rel: "icon"` and `href: "..."`.
+fn icon_href(source: str): String? {
+    const lower = source.to_lower()
+    var i = 0
+    while const at = lower[i..lower.len].find("<link") {
+        const start = i + at
+        i = start + 1
+        const after = start + 5
+        if after < lower.len && is_word(lower[after]) {
+            continue
+        }
+        var end = after
+        while end < source.len && source[end] != '>' {
+            end += 1
+        }
+        if end >= source.len {
+            continue
+        }
+        const tag = source[after..end]
+        if attribute(tag, "rel", false, ["shortcut icon", "icon"]) != None {
+            if const href = attribute(tag, "href", false, []) {
+                return href
+            }
+        }
+    }
+    for segment in source.split("\}") {
+        if attribute(segment, "rel", true, ["shortcut icon", "icon"]) != None {
+            if const href = attribute(segment, "href", true, []) {
+                return href
+            }
+        }
+    }
+    return None
+}
+
+/// `ProjectFaviconResolver.resolvePath`: the absolute path of the project's icon, or `None`.
+@blocking
+fn favicon_path(root: str): Result<String?, json.Value> {
+    if const icon = icon_path_setting(root) {
+        if const f = first_file(root, [icon.copy()])? {
+            return Some(f)
+        }
+    }
+    for c in FAVICON_CANDIDATES {
+        if const f = first_file(root, [c.copy()])? {
+            return Some(f)
+        }
+    }
+    for s in ICON_SOURCES {
+        const inside = paths.within(root, s) ?? continue
+        const text = match fs.read_text(inside.absolute) {
+            Ok(t) => t,
+            Err(e) => {
+                if file.is_not_found(e) {
+                    continue
+                }
+                return Err(node.cause("ProjectFaviconResolutionError", "Failed to resolve project favicon during read-source for workspace {root}.", Some(node.platform(e, "readFile", inside.absolute, "open"))))
+            }
+        }
+        if const href = icon_href(text) {
+            var clean = href.copy()
+            if clean.starts_with("/") {
+                clean = clean[1..clean.len].copy()
+            }
+            if const f = first_file(root, [path.join("public", clean), clean.copy()])? {
+                return Some(f)
+            }
+        }
+    }
+    return Ok(None)
+}
+
+// ---- Serving
+
+/// `decodeURIComponent`, `None` where it would throw.
+fn decode_component(s: str): String? {
+    return url.decode(s).ok()
+}
+
+/// What a token's claims allow: the file to serve, or `None` (404).
+@blocking
+pub fn resolve(a: Assets, token: str, requested: str, now: i64): String? {
+    const dot = token.find(".") ?? return None
+    const payload = token[0..dot]
+    var signature = token[dot + 1..token.len]
+    if const more = signature.find(".") {
+        signature = signature[0..more]
+    }
+    if payload.len == 0 || signature.len == 0 {
+        return None
+    }
+    const key = signing_key(a.secrets).ok() ?? return None
+    const want = encoding.base64_decode(tokens.signature(payload, key)).ok() ?? return None
+    const got = encoding.base64_decode(signature).ok() ?? return None
+    if got.len != want.len || !crypto.equal(got, want) {
+        return None
+    }
+    const raw = encoding.base64_decode(payload).ok() ?? return None
+    const claims = json.parse(String.from_utf8(raw).ok() ?? return None).ok() ?? return None
+    if claims.get("version").as_int() != Some(1) {
+        return None
+    }
+    const expires = claims.get("expiresAt").as_number() ?? return None
+    if expires <= now as f64 {
+        return None
+    }
+    const kind = claims.get("kind").as_text() ?? return None
+    if kind == "attachment" {
+        const id = claims.get("attachmentId").as_text() ?? return None
+        const p = attachment_path(a.attachments_dir, id) ?? return None
+        const info = file.info(p).ok() ?? return None
+        return if info.kind == file.Kind.File { Some(p) } else { None }
+    }
+    const root = claims.get("workspaceRoot").as_text() ?? return None
+    if kind == "project-favicon" {
+        const rel = claims.get("relativePath").as_text() ?? return None
+        return canonical_file(root, rel).ok()?
+    }
+    const decoded = decode_component(requested) ?? return None
+    if kind == "workspace-file-exact" {
+        const rel = claims.get("relativePath").as_text() ?? return None
+        if decoded != path.base(rel) {
+            return None
+        }
+        return canonical_file(root, rel).ok()?
+    }
+    if kind != "workspace-file" {
+        return None
+    }
+    const base = claims.get("baseRelativePath").as_text() ?? return None
+    if decoded.len == 0 || decoded.contains_char('\0') {
+        return None
+    }
+    for segment in decoded.replace("\\", "/").split("/") {
+        if segment == "." || segment == ".." || segment.starts_with(".") {
+            return None
+        }
+    }
+    if !is_page_asset(node.extname(decoded).to_lower()) {
+        return None
+    }
+    const joined = if base == "." { decoded.copy() } else { path.normalize(path.join(base, decoded)) }
+    return canonical_file(root, joined).ok()?
+}
+
+/// The type a file is served as, by its extension, as the `mime` package gives it.
+pub fn content_type(p: str): String {
+    const e = node.extname(p).to_lower()
+    const types = [
+        (".html", "text/html"), (".htm", "text/html"), (".pdf", "application/pdf"),
+        (".avif", "image/avif"), (".gif", "image/gif"), (".ico", "image/vnd.microsoft.icon"),
+        (".jpeg", "image/jpeg"), (".jpg", "image/jpeg"), (".png", "image/png"),
+        (".svg", "image/svg+xml"), (".webp", "image/webp"), (".bmp", "image/bmp"),
+        (".heic", "image/heic"), (".heif", "image/heif"), (".tiff", "image/tiff"),
+        (".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"),
+        (".otf", "font/otf"), (".ttf", "font/ttf"), (".woff", "font/woff"), (".woff2", "font/woff2"),
+        (".txt", "text/plain"), (".json", "application/json"), (".md", "text/markdown"),
+    ]
+    for (x, t) in types {
+        if e == x {
+            return t.copy()
+        }
+    }
+    return "application/octet-stream".copy()
+}
+
+/// `GET /api/assets/<token>/<name>`: the file with the headers Effect's file responses carry,
+/// or `404 Not Found`.
+pub async fn serve(a: Assets, req: http.Request): http.Response {
+    const p = req.path()
+    const suffix = p[ROUTE_PREFIX.len + 1..p.len]
+    const slash = suffix.find("/") ?? return http.text(404, "Not Found")
+    if slash <= 0 {
+        return http.text(404, "Not Found")
+    }
+    const token = suffix[0..slash].copy()
+    const rest = suffix[slash + 1..suffix.len].copy()
+    const ac = a.copy()
+    const found = await spawn(() => resolve(ac, token, rest, instant.now_ms()))
+    const f = found ?? return http.text(404, "Not Found")
+    const target = f.copy()
+    const read = await spawn(() => read_with_info(target))
+    if const r = read.ok() {
+        return r
+    }
+    return http.text(500, "Internal Server Error")
+}
+
+@blocking
+fn read_with_info(p: str): Result<http.Response> {
+    const info = file.info(p)?
+    const bytes = fs.read_bytes(p)?
+    var res = http.bytes(200, bytes, content_type(p))
+    res.headers["cache-control"] = "private, max-age=3600".copy()
+    res.headers["x-content-type-options"] = "nosniff".copy()
+    res.headers["etag"] = "\"{hex(info.size)}-{hex(info.modified_ms)}\""
+    res.headers["last-modified"] = date.from_unix_ms(info.modified_ms).to_http()
+    return res
+}
+
+fn hex(n: i64): String {
+    return "{n:x}"
+}
+
+test "encodeURIComponent" {
+    assert encode_component("a b/c?d.png") == "a%20b%2Fc%3Fd.png"
+    assert encode_component("é(x)!") == "%C3%A9(x)!"
+}
+
+test "the icon href of a link tag or an object" {
+    assert icon_href("<head><link rel=\"stylesheet\" href=\"a.css\"><LINK href='/img/fav.png?v=2' rel='icon'></head>") == Some("/img/fav.png".copy())
+    assert icon_href("links: [\{ rel: \"icon\", href: \"/favicon-32.png\" \}]") == Some("/favicon-32.png".copy())
+    assert icon_href("<link rel=\"iconx\" href=\"a\">") == None
+}
+
+test "preview types" {
+    assert is_image_preview("a/b.PNG") && is_preview_entry("x.html") && !is_preview_entry("x.txt")
+    assert is_page_asset(".woff2") && !is_page_asset(".txt")
+    assert content_type("a/b.svg") == "image/svg+xml" && content_type("x") == "application/octet-stream"
+}
