@@ -23,6 +23,8 @@ import type {
 import { mergeGitStatusParts } from "@t3tools/shared/git";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as Option from "effect/Option";
+import { VcsRefreshFeed, type VcsRefreshScope } from "./VcsRefreshFeed.ts";
 
 const DEFAULT_VCS_STATUS_REFRESH_INTERVAL = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
@@ -181,6 +183,10 @@ const normalizeCwd = (cwd: string) =>
 export const make = Effect.gen(function* () {
   const workflow = yield* GitWorkflowService.GitWorkflowService;
   const fs = yield* FileSystem.FileSystem;
+  // The Uni gateway follows the refreshes asked for here (VcsRefreshFeed); tests run without it.
+  const refreshFeed = yield* Effect.serviceOption(VcsRefreshFeed);
+  const publishRefreshRequest = (cwd: string, scope: VcsRefreshScope) =>
+    Option.isSome(refreshFeed) ? refreshFeed.value.publish(cwd, scope) : Effect.void;
   const changesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<VcsStatusChange>(),
     (pubsub) => PubSub.shutdown(pubsub),
@@ -348,6 +354,7 @@ export const make = Effect.gen(function* () {
     "VcsStatusBroadcaster.refreshLocalStatus",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+    yield* publishRefreshRequest(cwd, "local");
     return yield* refreshLocalStatusCore(cwd);
   });
 
@@ -366,6 +373,7 @@ export const make = Effect.gen(function* () {
     "VcsStatusBroadcaster.refreshStatus",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+    yield* publishRefreshRequest(cwd, "full");
     // invalidateStatus (not the two partial invalidations) so an explicit
     // refresh also bypasses GitManager's slow PR-lookup cache.
     yield* workflow.invalidateStatus(cwd);

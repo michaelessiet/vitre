@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -22,6 +23,7 @@ import type {
 import { GitManagerError } from "@t3tools/contracts";
 
 import * as VcsStatusBroadcaster from "./VcsStatusBroadcaster.ts";
+import * as VcsRefreshFeed from "./VcsRefreshFeed.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 
 const baseLocalStatus: VcsStatusLocalResult = {
@@ -169,6 +171,41 @@ describe("VcsStatusBroadcaster", () => {
       assert.equal(state.localInvalidationCalls, 1);
       assert.equal(state.remoteInvalidationCalls, 1);
     }).pipe(Effect.provide(makeTestLayer(state)));
+  });
+
+  it.effect("tells the refresh feed of each refresh asked for, for the Uni gateway", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const feed = yield* VcsRefreshFeed.VcsRefreshFeed;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const real = yield* fs.realPath(cwd);
+      const requests = yield* feed.requests.pipe(
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      yield* broadcaster.refreshLocalStatus(cwd);
+      yield* broadcaster.refreshStatus(cwd);
+      const seen = Array.from(yield* Fiber.join(requests));
+      assert.deepStrictEqual(seen, [
+        { sequence: 1, cwd: real, scope: "local" },
+        { sequence: 2, cwd: real, scope: "full" },
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(makeTestLayer(state).pipe(Layer.provideMerge(VcsRefreshFeed.layer))),
+    );
   });
 
   it.effect("keeps the cached snapshot unchanged when a refresh branch fails", () => {
